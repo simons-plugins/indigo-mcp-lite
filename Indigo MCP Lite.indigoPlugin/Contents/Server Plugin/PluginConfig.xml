@@ -10,23 +10,25 @@
         </List>
     </Field>
 
-    <!-- The line breaks in the two checkbox descriptions below are deliberate: Indigo
-         shows a hard return in this text as a line break. Continuation lines must
-         start at the left edge, because leading spaces are shown too. -->
+    <!-- A checkbox Description stays on one line: it does not wrap, and a hard return
+         in it cuts the text short. Keep it brief and put the detail in a label field,
+         which does wrap. -->
     <Field id="legacyTools" type="checkbox" defaultValue="false">
         <Label>Legacy tools:</Label>
-        <Description>Also register the lookup/control tools that Indigo 2026.1's
-own MCP server provides. Needed to reach objects without
-Remote Display, the second white channel (white2), or
-multi-key state search. Ignored before Indigo 2026.1.
-Takes effect after the plugin restarts.</Description>
+        <Description>Also register the tools Indigo 2026.1 provides itself</Description>
+    </Field>
+    <Field id="legacyToolsHelp" type="label" fontSize="small" fontColor="darkgray"
+           alignWithControl="true">
+        <Label>Needed to reach objects without Remote Display, the second white channel (white2), or multi-key state search. Ignored before Indigo 2026.1. Takes effect after the plugin restarts.</Label>
     </Field>
 
     <Field id="allowTagDelete" type="checkbox" defaultValue="false">
         <Label>Allow tag delete:</Label>
-        <Description>Let manage_tags delete tags (Indigo 2026.1+). Deleting a
-tag strips it from every object carrying it and cannot be
-undone; each delete also needs confirm=true.</Description>
+        <Description>Let manage_tags delete tags (Indigo 2026.1+)</Description>
+    </Field>
+    <Field id="allowTagDeleteHelp" type="label" fontSize="small" fontColor="darkgray"
+           alignWithControl="true">
+        <Label>Deleting a tag strips it from every object carrying it and cannot be undone. Each delete also needs confirm=true.</Label>
     </Field>
 
     <Field id="separator1" type="separator" />
