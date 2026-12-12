@@ -145,7 +145,7 @@ def _capture_pg_sql(db, *responses):
     """Run a query_history against canned psql stdout, returning the SQL
     strings handed to psql (the value after each -c)."""
     seen = []
-    canned = list(responses)
+    canned = list(responses) + [""]  # trailing: the `before` lookup (no earlier row)
 
     def fake_run(cmd, capture_output, text, timeout, env):
         seen.append(cmd[cmd.index("-c") + 1])
@@ -164,7 +164,7 @@ def test_pg_text_column_uses_distinct_on_not_avg():
     )
     with patcher:
         result = db.query_history(42, "operationstate", "24h")
-    query_sql = seen[-1]
+    query_sql = seen[-2]
     assert "AVG(" not in query_sql
     assert "DISTINCT ON (bucket)" in query_sql
     assert 'ORDER BY bucket, ts DESC' in query_sql
@@ -182,7 +182,7 @@ def test_pg_numeric_still_uses_avg():
     )
     with patcher:
         result = db.query_history(42, "programprogress", "24h")
-    assert "AVG(" in seen[-1]
+    assert "AVG(" in seen[-2]
     assert [p["v"] for p in result["points"]] == [40.0, 60.0]
 
 
@@ -198,8 +198,8 @@ def test_pg_epoch_extraction_interprets_ts_as_local():
     )
     with patcher:
         db.query_history(42, "onoffstate", "1h")
-    assert "EXTRACT(EPOCH FROM (ts AT TIME ZONE 'Europe/London'))" in seen[-1]
-    assert "EXTRACT(EPOCH FROM ts)" not in seen[-1]
+    assert "EXTRACT(EPOCH FROM (ts AT TIME ZONE 'Europe/London'))" in seen[-2]
+    assert "EXTRACT(EPOCH FROM ts)" not in seen[-2]
 
 
 def test_pg_bucketed_epoch_extraction_interprets_ts_as_local():
@@ -211,7 +211,7 @@ def test_pg_bucketed_epoch_extraction_interprets_ts_as_local():
     )
     with patcher:
         db.query_history(42, "sensorvalue", "24h")
-    assert "EXTRACT(EPOCH FROM (ts AT TIME ZONE 'Europe/London'))" in seen[-1]
+    assert "EXTRACT(EPOCH FROM (ts AT TIME ZONE 'Europe/London'))" in seen[-2]
 
 
 def test_pg_window_start_is_local_wall_time():
@@ -227,7 +227,7 @@ def test_pg_window_start_is_local_wall_time():
     with patcher:
         db.query_history(42, "onoffstate", "1h")
     # WHERE ts >= '<start>' must be ~1h before *local* now, not UTC now.
-    start_str = seen[-1].split("ts >= '")[1].split("'")[0]
+    start_str = seen[-2].split("ts >= '")[1].split("'")[0]
     start = datetime.strptime(start_str, "%Y-%m-%d %H:%M:%S")
     expected = datetime.now(ZoneInfo("Europe/London")).replace(tzinfo=None) - timedelta(hours=1)
     assert abs((start - expected).total_seconds()) < 30
@@ -249,8 +249,8 @@ def test_pg_custom_timezone_reaches_sql_and_window():
     )
     with patcher:
         db.query_history(42, "onoffstate", "1h")
-    assert "AT TIME ZONE 'Asia/Tokyo'" in seen[-1]
-    start_str = seen[-1].split("ts >= '")[1].split("'")[0]
+    assert "AT TIME ZONE 'Asia/Tokyo'" in seen[-2]
+    start_str = seen[-2].split("ts >= '")[1].split("'")[0]
     start = datetime.strptime(start_str, "%Y-%m-%d %H:%M:%S")
     expected = datetime.now(
         ZoneInfo("Asia/Tokyo")).replace(tzinfo=None) - timedelta(hours=1)
@@ -458,6 +458,7 @@ def test_pg_stdout_parsing_through_query_history():
     responses = [
         "onOffState\tboolean\nsensorValue\tdouble precision\n",  # get_columns
         "1753100000\tt\n1753100600\tf\n1753101200\t\n",           # raw rows
+        "",                                                       # before
     ]
 
     def fake_run(cmd, capture_output, text, timeout, env):
@@ -476,3 +477,234 @@ def test_pg_error_hints_order():
         'FATAL: database "typo" does not exist')
     assert "role (user)" in db._diagnose_pg_error(
         'FATAL: role "Simon" does not exist')
+
+
+# ----- `before` (value in force at window start) and `columns` -------------
+
+
+@pytest.fixture
+def sparse_db(tmp_path):
+    """Device 7: SQL Logger writes only on change, so `setpoint` is sparse
+    (one row before the 24h window, none inside) and `flat` has a row
+    before the window and none after; `fresh` has no row before it."""
+    path = str(tmp_path / "sparse.sqlite")
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE device_history_7 (id INTEGER PRIMARY KEY, ts TIMESTAMP, "
+        "sensorValue REAL, setpoint REAL, mode TEXT, onOff BOOLEAN, fresh REAL)"
+    )
+    now = int(time.time())
+    rows = [
+        # before the 24h window: setpoint=19, mode='auto', onOff=1
+        (1, _ts(now - 3 * 86400), 18.0, 19.0, "auto", 1, None),
+        (2, _ts(now - 2 * 86400), 18.5, None, None, None, None),  # NULLs skipped
+        # inside the 1h..24h windows: only sensorValue and fresh change
+        (3, _ts(now - 1800), 20.0, None, None, None, 5.0),
+        (4, _ts(now - 600), 21.25, None, None, None, 6.0),
+    ]
+    conn.executemany("INSERT INTO device_history_7 VALUES (?,?,?,?,?,?,?)", rows)
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_before_numeric_present_with_correct_value(sparse_db):
+    r = _db(sparse_db).query_history(7, "sensorValue", "24h")
+    # latest row strictly before the 24h window is the now-2d one
+    assert r["before"]["v"] == 18.5
+    assert abs(r["before"]["t"] - (time.time() - 2 * 86400)) < 5
+    assert [p["v"] for p in r["points"]] != []
+
+
+def test_before_null_when_no_earlier_row(sparse_db):
+    r = _db(sparse_db).query_history(7, "fresh", "24h")
+    assert r["before"] is None
+    assert "before_error" not in r
+
+
+def test_before_on_empty_window_sets_current_and_keeps_min_max_null(sparse_db):
+    r = _db(sparse_db).query_history(7, "setpoint", "24h")
+    assert r["points"] == []
+    assert r["before"]["v"] == 19.0
+    assert r["current"] == 19.0
+    assert r["min"] is None and r["max"] is None
+
+
+def test_empty_window_without_earlier_row_is_all_null(sparse_db):
+    # a column with no rows at all: no points, no before, no current
+    conn = sqlite3.connect(sparse_db)
+    conn.execute("ALTER TABLE device_history_7 ADD COLUMN never REAL")
+    conn.commit()
+    conn.close()
+    r = _db(sparse_db).query_history(7, "never", "24h")
+    assert r["points"] == [] and r["before"] is None and r["current"] is None
+
+
+def test_before_bool_and_text_conversion(sparse_db):
+    db = _db(sparse_db)
+    assert db.query_history(7, "onOff", "24h")["before"]["v"] == 1.0
+    assert db.query_history(7, "mode", "24h")["before"]["v"] == "auto"
+    assert db.query_history(7, "mode", "24h")["current"] == "auto"
+
+
+def test_before_is_strictly_before_window_start(sparse_db):
+    # rows at now-1800 and now-600 are inside the 1h window, so `before`
+    # is the newest row older than that: the now-2d one.
+    r = _db(sparse_db).query_history(7, "sensorValue", "1h")
+    assert r["before"]["v"] == 18.5
+    assert [p["v"] for p in r["points"]] == [20.0, 21.25]
+
+
+def test_before_lookup_failure_reports_before_error_keeps_points(sparse_db):
+    db = _db(sparse_db)
+    db._query_before = MagicMock(side_effect=RuntimeError("psql exploded"))
+    r = db.query_history(7, "sensorValue", "24h")
+    assert r["before"] is None
+    assert "psql exploded" in r["before_error"]
+    assert [p["v"] for p in r["points"]] == [20.0, 21.25]
+
+
+def test_before_lookup_failure_in_execute_layer(sparse_db):
+    """Fail the actual SQL execution of the before query only."""
+    db = _db(sparse_db)
+    real = db._execute
+
+    def flaky(sql, params=()):
+        if "LIMIT 1" in sql:
+            raise RuntimeError("db went away")
+        return real(sql, params)
+
+    db._execute = flaky
+    r = db.query_history(7, "setpoint", "24h")
+    assert r["points"] == [] and r["before"] is None
+    assert "db went away" in r["before_error"]
+    assert r["current"] is None  # not invented
+
+
+def test_pg_before_query_shape():
+    db = HistoryDB(db_type="postgresql", logger=MagicMock())
+    seen, patcher = _capture_pg_sql(
+        db, "setpoint\tdouble precision\n", "", "1753000000\t19.5\n")
+    with patcher:
+        r = db.query_history(42, "setpoint", "24h")
+    sql = seen[-1]
+    assert "ts < '" in sql and "ORDER BY ts DESC LIMIT 1" in sql
+    assert "AT TIME ZONE 'Europe/London'" in sql and '"setpoint" IS NOT NULL' in sql
+    assert r["before"] == {"t": 1753000000, "v": 19.5}
+    assert r["current"] == 19.5
+
+
+def test_pg_before_text_empty_string_is_a_real_value():
+    db = HistoryDB(db_type="postgresql", logger=MagicMock())
+    seen, patcher = _capture_pg_sql(
+        db, "mode\ttext\n", "", "1753000000\t\n")
+    with patcher:
+        r = db.query_history(42, "mode", "24h")
+    assert r["before"] == {"t": 1753000000, "v": ""}
+
+
+# ----- tool: columns -------------------------------------------------------
+
+
+def _tool(sparse_db, **args):
+    return _query_sql_logger_handler(
+        {"device_id": 7, **args}, _provider(_db(sparse_db)))
+
+
+def test_tool_columns_happy_path_shape(sparse_db):
+    r = _tool(sparse_db, columns=["sensorvalue", "setpoint"], time_range="24h")
+    assert set(r) == {"device_id", "time_range", "series"}
+    assert r["device_id"] == 7 and r["time_range"] == "24h"
+    a, b = r["series"]
+    assert a["column"] == "sensorValue"  # exact case
+    assert set(a) == {"column", "points", "min", "max", "current", "type", "before"}
+    assert b["column"] == "setpoint" and b["points"] == [] and b["before"]["v"] == 19.0
+
+
+def test_tool_columns_one_bad_column_is_visible_others_return(sparse_db):
+    r = _tool(sparse_db, columns=["sensorValue", "nope"])
+    good, bad = r["series"]
+    assert good["points"]
+    assert bad["column"] == "nope" and "not found" in bad["error"]
+    assert "points" not in bad
+
+
+def test_tool_columns_all_bad_is_a_failed_call(sparse_db):
+    with pytest.raises(ValueError, match="every requested column failed.*nope.*zip"):
+        _tool(sparse_db, columns=["nope", "zip"])
+
+
+def test_tool_columns_per_column_query_error_is_per_series(sparse_db):
+    db = _db(sparse_db)
+    real = db._query_raw
+
+    def boom(table, column, start_ts):
+        if column == "sensorValue":
+            raise RuntimeError("bad read")
+        return real(table, column, start_ts)
+
+    db._query_raw = boom
+    r = _query_sql_logger_handler(
+        {"device_id": 7, "columns": ["sensorValue", "onOff"], "time_range": "1h"},
+        _provider(db))
+    assert "bad read" in r["series"][0]["error"]
+    assert r["series"][1]["type"] == "bool"
+
+
+def test_tool_columns_reads_column_metadata_once(sparse_db):
+    db = _db(sparse_db)
+    real = db.get_columns
+    db.get_columns = MagicMock(side_effect=real)
+    _query_sql_logger_handler(
+        {"device_id": 7, "columns": ["sensorValue", "setpoint", "mode"]}, _provider(db))
+    assert db.get_columns.call_count == 1
+
+
+def test_tool_columns_missing_table_is_failed_call(sparse_db):
+    with pytest.raises(ValueError, match="no SQL Logger history for device 999"):
+        _query_sql_logger_handler(
+            {"device_id": 999, "columns": ["a"]}, _provider(_db(sparse_db)))
+
+
+def test_tool_columns_metadata_connection_failure_is_failed_call(sparse_db):
+    db = _db(sparse_db)
+    db.get_columns = MagicMock(side_effect=RuntimeError("conn refused"))
+    with pytest.raises(ValueError, match="SQL Logger query failed: conn refused"):
+        _query_sql_logger_handler(
+            {"device_id": 7, "columns": ["a", "b"]}, _provider(db))
+
+
+@pytest.mark.parametrize("args,match", [
+    ({"column": "a", "columns": ["a"]}, "not both"),
+    ({}, "one of `column`"),
+    ({"columns": []}, "non-empty list"),
+    ({"columns": "setpoint"}, "non-empty list"),
+    ({"columns": ["a", "A"]}, "more than once"),
+    ({"columns": [f"c{i}" for i in range(9)]}, "at most 8"),
+    ({"columns": ["a", ""]}, "non-empty string"),
+    ({"columns": ["a", 3]}, "non-empty string"),
+])
+def test_tool_columns_argument_errors_are_friendly(sparse_db, args, match):
+    with pytest.raises(ValueError, match=match):
+        _tool(sparse_db, **args)
+
+
+def test_tool_eight_columns_allowed(sparse_db):
+    cols = ["sensorValue", "setpoint", "mode", "onOff", "fresh"]
+    assert len(_tool(sparse_db, columns=cols)["series"]) == 5
+
+
+def test_tool_single_column_shape_unchanged_plus_before(sparse_db):
+    r = _tool(sparse_db, column="sensorValue", time_range="1h")
+    assert set(r) == {"points", "min", "max", "current", "type", "before"}
+
+
+def test_tool_schema_required_is_device_id_only(mock_indigo):
+    from mcp_handler import MCPHandler
+    from tools import history
+    h = MCPHandler()
+    history.register(h, history_db_provider=lambda: None)
+    schema = h._tools["query_sql_logger"]["inputSchema"]
+    assert schema["required"] == ["device_id"]
+    assert schema["properties"]["columns"]["maxItems"] == 8
+    assert schema["properties"]["column"]["type"] == "string"

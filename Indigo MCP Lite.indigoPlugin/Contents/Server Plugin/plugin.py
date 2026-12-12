@@ -242,6 +242,7 @@ class Plugin(indigo.PluginBase):
                                   logger=self.logger,
                                   legacy_tools=self._legacy_tools,
                                   slim=self._slim,
+                                  plugin_folder=getattr(self, "pluginFolderPath", None),
                                   # Read per call, so the pref applies
                                   # without a restart.
                                   allow_tag_delete=lambda: _pref_bool(

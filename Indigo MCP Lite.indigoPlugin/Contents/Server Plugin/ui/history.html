@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Indigo history</title>
+<style>
+:root { color-scheme: light; --bg:#fff; --fg:#1f2328; --muted:#656d76; --line:#d0d7de; --grid:#e6e9ed; --chip:#f3f4f6; --err:#b42318; }
+:root[data-theme="dark"] { color-scheme: dark; --bg:#1b1d21; --fg:#e6e8eb; --muted:#9aa2ad; --line:#3a3f46; --grid:#2c3036; --chip:#2a2e34; --err:#ff8a80; }
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--fg); }
+body { font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; padding: 10px; min-width: 320px; }
+button { font: inherit; color: inherit; background: var(--chip); border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+button[aria-pressed="true"] { border-color: var(--fg); font-weight: 600; }
+button:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+.row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.chip { display: inline-flex; align-items: center; gap: 5px; }
+.dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; border: 1px solid var(--muted); }
+.chip[aria-pressed="true"] .dot { border-color: transparent; }
+#note, #host { color: var(--muted); margin: 0 0 8px; }
+#host { color: var(--err); }
+#plot { position: relative; }
+svg { display: block; width: 100%; touch-action: pan-y; }
+svg text { fill: var(--muted); font-size: 10px; }
+.grid { stroke: var(--grid); stroke-width: 1; }
+.line { fill: none; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
+#cross { stroke: var(--muted); stroke-dasharray: 3 3; }
+#tip { position: absolute; top: 0; pointer-events: none; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font-size: 12px; white-space: nowrap; display: none; }
+#tip b { font-weight: 600; }
+#legend { margin-top: 8px; display: grid; gap: 4px; }
+.leg { display: grid; grid-template-columns: 12px 1fr; gap: 2px 6px; align-items: baseline; }
+.leg .sw { width: 10px; height: 3px; border-radius: 2px; }
+.leg .stats { color: var(--muted); }
+.leg .bad { color: var(--err); }
+table { border-collapse: collapse; margin-top: 4px; width: 100%; }
+td, th { text-align: left; padding: 2px 8px 2px 0; border-bottom: 1px solid var(--grid); font-weight: normal; }
+th { color: var(--muted); }
+h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
+</style>
+</head>
+<body>
+<p id="host" hidden></p>
+<div class="row" id="ranges" role="group" aria-label="Time range"></div>
+<div class="row" id="chips" role="group" aria-label="Columns"></div>
+<p id="note" hidden></p>
+<div id="plot"><svg id="svg" role="img" aria-label="History chart"></svg><div id="tip"></div></div>
+<div id="legend"></div>
+<div id="texts"></div>
+<script>
+(function () {
+  "use strict";
+  var SVGNS = "http://www.w3.org/2000/svg";
+  var RANGES = ["1h", "6h", "24h", "7d", "30d"];
+  var PALETTE = {
+    light: ["#1f6feb", "#d9480f", "#2b8a3e", "#9c36b5", "#c2255c", "#0b7285", "#a66a00", "#5f3dc4"],
+    dark: ["#6cb0ff", "#ff9150", "#5fd47a", "#d39bf0", "#ff7aa8", "#4dd4e8", "#ffc84a", "#a99bff"]
+  };
+  var RANGE_SECONDS = { "1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800, "30d": 2592000 };
+  var BUCKET = { "6h": 120, "24h": 300, "7d": 1800, "30d": 10800 };  // 1h is raw: no bucket
+  var TIMEOUT_MS = 20000;
+  var H = 220, PAD = { l: 8, r: 8, t: 8, b: 20 };
+
+  var theme = "light";
+  var initialized = false;
+  var nextId = 1;
+  var pending = {};
+  var deviceId = null, range = "24h";
+  var series = {};        // key (lowercase column) -> series object
+  var order = [];         // keys in add order
+  var columns = null;     // [{name,type}] or null
+  var columnsErr = null;
+  var initialKeys = [], initialAwaitingHost = false, hostResult = null;
+  var seen = [];          // keys in first-seen order (colour fallback)
+  var hover = null;       // x pixel or null
+
+  function $(id) { return document.getElementById(id); }
+  function el(tag, attrs, text) {
+    var e = document.createElement(tag);
+    if (attrs) for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  function svgEl(tag, attrs) {
+    var e = document.createElementNS(SVGNS, tag);
+    for (var k in attrs) e.setAttribute(k, attrs[k]);
+    return e;
+  }
+
+  // ---- transport -------------------------------------------------------
+  function post(msg) { window.parent.postMessage(msg, "*"); }
+  function notify(method, params) { post({ jsonrpc: "2.0", method: method, params: params || {} }); }
+  function request(method, params) {
+    return new Promise(function (resolve, reject) {
+      var id = nextId++;
+      var timer = setTimeout(function () {
+        delete pending[id];
+        reject(new Error("no reply from host within " + (TIMEOUT_MS / 1000) + "s"));
+      }, TIMEOUT_MS);
+      pending[id] = { resolve: resolve, reject: reject, timer: timer };
+      post({ jsonrpc: "2.0", id: id, method: method, params: params || {} });
+    });
+  }
+  function respond(id, result) { post({ jsonrpc: "2.0", id: id, result: result }); }
+
+  window.addEventListener("message", function (ev) {
+    if (ev.source !== window.parent) return;
+    var m = ev.data;
+    if (!m || m.jsonrpc !== "2.0") return;
+    if (m.method) {
+      if (m.id !== undefined && m.id !== null) {
+        if (m.method === "ui/resource-teardown" || m.method === "ping") respond(m.id, {});
+        else post({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "Method not found: " + m.method } });
+      } else {
+        onNotification(m.method, m.params || {});
+      }
+      return;
+    }
+    var p = pending[m.id];
+    if (!p) return;
+    clearTimeout(p.timer);
+    delete pending[m.id];
+    if (m.error) p.reject(new Error(m.error.message || "JSON-RPC error " + m.error.code));
+    else p.resolve(m.result);
+  });
+
+  function onNotification(method, params) {
+    if (method === "ui/notifications/tool-input") {
+      var a = params.arguments || {};
+      var names = [];
+      if (Array.isArray(a.columns)) names = a.columns;
+      else if (typeof a.column === "string") names = [a.column];
+      names = names.filter(function (n) { return typeof n === "string" && n; });
+      if (a.device_id != null && names.length) {
+        deviceId = a.device_id;
+        if (RANGES.indexOf(a.time_range) >= 0) range = a.time_range;
+        initialKeys = [];
+        names.forEach(function (n) {
+          var k = n.toLowerCase();
+          if (initialKeys.indexOf(k) < 0) initialKeys.push(k);
+          addSeries(n, false);
+        });
+        initialAwaitingHost = true;
+        renderRanges();
+        loadColumns();
+        if (hostResult) applyHostResult();
+        render();
+      }
+    } else if (method === "ui/notifications/tool-result") {
+      hostResult = params;
+      if (initialKeys.length) applyHostResult();
+    } else if (method === "ui/notifications/tool-cancelled") {
+      if (initialKeys.length && initialAwaitingHost) {
+        initialAwaitingHost = false;
+        initialKeys.forEach(function (k) { fail(series[k], "tool call was cancelled"); });
+        render();
+      }
+    } else if (method === "ui/notifications/host-context-changed") {
+      if (params.theme) setTheme(params.theme);
+    }
+  }
+
+  // ---- data ------------------------------------------------------------
+  function toolErrorMessage(res) {
+    var text = res && res.content && res.content[0] && res.content[0].text;
+    var msg = text || "tool error";
+    try { var j = JSON.parse(text); if (j && j.error) msg = j.error; } catch (e) { /* keep raw text */ }
+    return msg;
+  }
+  function parseJSON(res) {
+    // CallToolResult -> parsed JSON object, or throws with a readable message.
+    if (res && res.isError) throw new Error(toolErrorMessage(res));
+    var text = res && res.content && res.content[0] && res.content[0].text;
+    if (typeof text !== "string") throw new Error("unexpected result (no text content)");
+    var data;
+    try { data = JSON.parse(text); } catch (e) { throw new Error("could not parse result: " + e.message); }
+    if (!data || typeof data !== "object") throw new Error("unexpected result shape");
+    return data;
+  }
+  function fail(s, msg) { if (s) { s.status = "error"; s.err = msg; s.data = null; } }
+  function setData(s, d) {
+    // d: one column's result {points, before, ...} or {column, error}.
+    if (d.error) { fail(s, String(d.error)); return; }
+    if (!Array.isArray(d.points)) { fail(s, "unexpected result shape (no points list)"); return; }
+    s.data = d;
+    s.err = null;
+    s.status = d.points.length ? "ok" : (d.before ? "unchanged" : "empty");
+    if (typeof d.column === "string" && d.column) s.name = d.column;
+  }
+  function applyResult(targets, res) {
+    // Single shape ({points}) for one target, or multi shape ({series}).
+    var data;
+    try { data = parseJSON(res); } catch (e) { targets.forEach(function (s) { fail(s, e.message); }); return; }
+    if (Array.isArray(data.series)) {
+      var by = {};
+      data.series.forEach(function (e) {
+        if (e && typeof e.column === "string") by[e.column.toLowerCase()] = e;
+      });
+      targets.forEach(function (s) {
+        var e = by[s.key];
+        if (e) setData(s, e); else fail(s, "column missing from result");
+      });
+    } else if (targets.length === 1) {
+      setData(targets[0], data);
+    } else {
+      targets.forEach(function (s) { fail(s, "unexpected result shape (no series list)"); });
+    }
+  }
+  function applyHostResult() {
+    var r = hostResult;
+    hostResult = null;
+    if (!initialAwaitingHost) return;
+    initialAwaitingHost = false;
+    var targets = initialKeys.map(function (k) { return series[k]; }).filter(Boolean);
+    targets.forEach(function (s) { s.seq++; });
+    applyResult(targets, r);
+    render();
+  }
+  function load(targets, args) {
+    // One query_sql_logger call for `targets`; stale replies are dropped.
+    if (!targets.length) return;
+    var seqs = targets.map(function (s) { s.status = "loading"; s.err = null; return ++s.seq; });
+    var base = { device_id: deviceId, time_range: range };
+    for (var k in args) base[k] = args[k];
+    request("tools/call", { name: "query_sql_logger", arguments: base })
+      .then(function (res) {
+        var fresh = targets.filter(function (s, i) { return series[s.key] === s && s.seq === seqs[i]; });
+        applyResult(fresh, res);
+      }, function (e) {
+        targets.forEach(function (s, i) { if (series[s.key] === s && s.seq === seqs[i]) fail(s, e.message); });
+      })
+      .then(render);
+    render();
+  }
+  function loadColumns() {
+    request("tools/call", { name: "list_sql_logger_columns", arguments: { device_id: deviceId } })
+      .then(function (res) {
+        var d = parseJSON(res);
+        if (!Array.isArray(d.columns)) throw new Error("unexpected result shape (no columns list)");
+        columns = d.columns;
+        // Use the real-cased names.
+        columns.forEach(function (c) { var s = series[c.name.toLowerCase()]; if (s) s.name = c.name; });
+      })
+      .then(null, function (e) { columns = null; columnsErr = e.message; })
+      .then(function () { renderChips(); render(); });
+  }
+
+  function addSeries(name, doLoad) {
+    var key = name.toLowerCase();
+    if (series[key]) return;
+    if (seen.indexOf(key) < 0) seen.push(key);
+    series[key] = { key: key, name: name, status: "loading", err: null, data: null, seq: 0 };
+    order.push(key);
+    if (doLoad) load([series[key]], { column: name });
+  }
+  function removeSeries(key) {
+    delete series[key];
+    order = order.filter(function (k) { return k !== key; });
+    initialKeys = initialKeys.filter(function (k) { return k !== key; });
+  }
+  function slotOf(key) {
+    // Stable per column: index in the column list, else order first seen.
+    if (columns) {
+      for (var i = 0; i < columns.length; i++) if (columns[i].name.toLowerCase() === key) return i;
+      return columns.length + seen.indexOf(key);
+    }
+    return seen.indexOf(key);
+  }
+  function color(key) {
+    var p = PALETTE[theme];
+    return p[slotOf(key) % p.length];
+  }
+
+  // ---- controls --------------------------------------------------------
+  function renderRanges() {
+    var box = $("ranges");
+    box.textContent = "";
+    RANGES.forEach(function (r) {
+      var b = el("button", { type: "button", "aria-pressed": String(r === range) }, r);
+      b.addEventListener("click", function () {
+        if (r === range) return;
+        range = r;
+        renderRanges();
+        initialAwaitingHost = false;
+        load(order.map(function (k) { return series[k]; }),
+             { columns: order.map(function (k) { return series[k].name; }) });
+      });
+      box.appendChild(b);
+    });
+  }
+  function renderChips() {
+    var box = $("chips");
+    box.textContent = "";
+    var note = $("note");
+    if (columnsErr) {
+      note.hidden = false;
+      note.textContent = "Other columns could not be listed: " + columnsErr;
+    } else { note.hidden = true; }
+    (columns || []).forEach(function (c) {
+      var key = c.name.toLowerCase();
+      var on = !!series[key];
+      var b = el("button", { type: "button", class: "chip", "aria-pressed": String(on), title: c.type });
+      var dot = el("span", { class: "dot" });
+      if (on) dot.style.background = color(key);
+      b.appendChild(dot);
+      b.appendChild(document.createTextNode(c.name));
+      b.addEventListener("click", function () {
+        if (series[key]) removeSeries(key); else addSeries(c.name, true);
+        renderChips(); render();
+      });
+      box.appendChild(b);
+    });
+  }
+
+  // ---- chart -----------------------------------------------------------
+  function drawable(s) {
+    return (s.status === "ok" || s.status === "unchanged") && s.data.type !== "text";
+  }
+  function plotted() {
+    return order.map(function (k) { return series[k]; }).filter(drawable);
+  }
+  function fmtNum(v) {
+    if (v == null) return "-";
+    var a = Math.abs(v);
+    return (a !== 0 && (a >= 1e6 || a < 0.01)) ? v.toExponential(2) : String(Math.round(v * 100) / 100);
+  }
+  function fmtVal(s, v) {
+    if (v == null) return "-";
+    return s.data && s.data.type === "bool" ? (v ? "on" : "off") : fmtNum(v);
+  }
+  function fmtTime(t, withDate) {
+    var d = new Date(t * 1000);
+    var tm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    return withDate ? d.toLocaleDateString([], { month: "short", day: "numeric" }) + " " + tm : tm;
+  }
+  function numericPoints(s) {
+    return s.data.points.filter(function (p) { return p.v != null; });
+  }
+  function heldValue(s, t) {
+    // Value in force at time t: last point at or before it, else `before`, else null.
+    var best = null;
+    numericPoints(s).forEach(function (p) { if (p.t <= t) best = p; });
+    if (best) return best.v;
+    return s.data.before && s.data.before.v != null ? s.data.before.v : null;
+  }
+  // Path vertices [t, v] for hold-last-value drawing; nothing is drawn
+  // before the first known value.
+  function seriesVerts(s, t0, t1) {
+    var pts = numericPoints(s), bool = s.data.type === "bool", bw = BUCKET[range];
+    var straight = !bool && bw ? 2 * bw : -1;
+    var v = [], prev = null, i;
+    if (s.data.before && s.data.before.v != null) {
+      prev = { t: t0, v: s.data.before.v, isBefore: true };
+      v.push([t0, prev.v]);
+    }
+    for (i = 0; i < pts.length; i++) {
+      var p = pts[i];
+      if (prev === null) v.push([p.t, p.v]);
+      else if (!prev.isBefore && straight > 0 && p.t - prev.t <= straight) v.push([p.t, p.v]);
+      else { v.push([p.t, prev.v]); v.push([p.t, p.v]); }  // hold flat, then step
+      prev = p;
+    }
+    if (prev !== null) v.push([t1, prev.v]);
+    return v;
+  }
+
+  var geom = null;
+  function render() {
+    renderLegend();
+    renderChart();
+    renderTexts();
+    reportSize();
+  }
+  function renderChart() {
+    var svg = $("svg");
+    svg.textContent = "";
+    var W = Math.max(280, $("plot").clientWidth);
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.setAttribute("height", H);
+    var list = plotted();
+    geom = null;
+    if (!list.length) {
+      var msg = order.length ? "No chart data to plot" : "Waiting for chart data";
+      var t = svgEl("text", { x: W / 2, y: H / 2, "text-anchor": "middle" });
+      t.textContent = msg;
+      svg.appendChild(t);
+      return;
+    }
+    // Nominal window, identical for every series.
+    var t1 = Math.floor(Date.now() / 1000), t0 = t1 - RANGE_SECONDS[range];
+    var iw = W - PAD.l - PAD.r, ih = H - PAD.t - PAD.b;
+    function X(t) { return PAD.l + (Math.min(Math.max(t, t0), t1) - t0) / (t1 - t0) * iw; }
+    var i;
+    for (i = 0; i <= 4; i++) {
+      var gy = PAD.t + ih * i / 4;
+      svg.appendChild(svgEl("line", { x1: PAD.l, x2: W - PAD.r, y1: gy, y2: gy, class: "grid" }));
+    }
+    var span = t1 - t0, withDate = span > 86400;
+    // Fewer labels when narrow, so dated labels cannot overlap.
+    var nSeg = W < 520 ? (withDate ? 1 : 2) : 3;
+    for (i = 0; i <= nSeg; i++) {
+      var tt = t0 + span * i / nSeg;
+      var anchor = i === 0 ? "start" : (i === nSeg ? "end" : "middle");
+      var lbl = svgEl("text", { x: X(tt), y: H - 5, "text-anchor": anchor });
+      lbl.textContent = fmtTime(tt, withDate);
+      svg.appendChild(lbl);
+    }
+    list.forEach(function (s) {
+      var vals = numericPoints(s).map(function (p) { return p.v; });
+      if (s.data.before && s.data.before.v != null) vals.push(s.data.before.v);
+      var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
+      var flat = hi === lo;
+      s.scale = function (v) { return PAD.t + ih * (flat ? 0.5 : 1 - (v - lo) / (hi - lo)); };
+      var verts = seriesVerts(s, t0, t1), d = "";
+      verts.forEach(function (p, j) {
+        d += (j === 0 ? "M" : "L") + X(p[0]).toFixed(1) + " " + s.scale(p[1]).toFixed(1);
+      });
+      if (verts.length === 1) d += "h0.1"; // a lone point still draws
+      svg.appendChild(svgEl("path", { d: d, class: "line", stroke: color(s.key) }));
+    });
+    var cross = svgEl("line", { id: "cross", y1: PAD.t, y2: H - PAD.b, x1: 0, x2: 0, style: "display:none" });
+    svg.appendChild(cross);
+    geom = { t0: t0, t1: t1, iw: iw, W: W, X: X, list: list, cross: cross, dots: [] };
+    list.forEach(function (s) {
+      var c = svgEl("circle", { r: 3.5, fill: color(s.key), style: "display:none" });
+      svg.appendChild(c);
+      geom.dots.push(c);
+    });
+    if (hover !== null) showHover(hover);
+  }
+  function hideHover() {
+    hover = null;
+    $("tip").style.display = "none";
+    if (geom) { geom.cross.style.display = "none"; geom.dots.forEach(function (c) { c.style.display = "none"; }); }
+  }
+  function showHover(px) {
+    if (!geom) return;
+    hover = px;
+    var g = geom;
+    var cx = Math.min(Math.max(px, PAD.l), PAD.l + g.iw);
+    var t = g.t0 + (cx - PAD.l) / g.iw * (g.t1 - g.t0);
+    var tip = $("tip");
+    tip.textContent = "";
+    tip.appendChild(el("b", null, fmtTime(t, true)));
+    g.list.forEach(function (s, idx) {
+      var v = heldValue(s, t);
+      var dot = g.dots[idx];
+      if (v === null) { dot.style.display = "none"; return; }  // before its first known value
+      dot.setAttribute("cx", cx); dot.setAttribute("cy", s.scale(v)); dot.style.display = "";
+      var row = el("div");
+      var sw = el("span", { class: "dot" }); sw.style.background = color(s.key); sw.style.borderColor = "transparent";
+      row.appendChild(sw);
+      row.appendChild(document.createTextNode(" " + s.name + ": " + fmtVal(s, v)));
+      tip.appendChild(row);
+    });
+    g.cross.setAttribute("x1", cx); g.cross.setAttribute("x2", cx); g.cross.style.display = "";
+    tip.style.display = "block";
+    var left = cx + 10;
+    if (left + tip.offsetWidth > g.W) left = cx - 10 - tip.offsetWidth;
+    tip.style.left = Math.max(0, left) + "px";
+  }
+  function pointerX(ev) {
+    var r = $("svg").getBoundingClientRect();
+    return (ev.clientX - r.left) * (geom ? geom.W / r.width : 1);
+  }
+  $("svg").addEventListener("pointermove", function (ev) { showHover(pointerX(ev)); });
+  $("svg").addEventListener("pointerdown", function (ev) { showHover(pointerX(ev)); });
+  $("svg").addEventListener("pointerleave", function (ev) { if (ev.pointerType === "mouse") hideHover(); });
+
+  // ---- legend and text table ------------------------------------------
+  function renderLegend() {
+    var box = $("legend");
+    box.textContent = "";
+    order.forEach(function (k) {
+      var s = series[k];
+      var row = el("div", { class: "leg" });
+      var sw = el("span", { class: "sw" }); sw.style.background = color(k);
+      row.appendChild(sw);
+      var info = el("div");
+      info.appendChild(el("b", null, s.name));
+      var line, d = s.data, before = d && d.before;
+      var withDate = RANGE_SECONDS[range] > 86400;
+      if (s.status === "loading") line = el("span", { class: "stats" }, " loading...");
+      else if (s.status === "error") line = el("span", { class: "bad" }, " error: " + s.err);
+      else if (s.status === "empty") line = el("span", { class: "stats" }, " no data in this range");
+      else if (s.status === "unchanged") line = el("span", { class: "stats" },
+        " unchanged since " + fmtTime(before.t, true) + ": " + (d.type === "text" ? String(before.v) : fmtVal(s, before.v)));
+      else if (d.type === "text") line = el("span", { class: "stats" }, " text, current: " + (d.current == null ? "-" : d.current));
+      else line = el("span", { class: "stats" },
+        " min " + fmtVal(s, d.min) + " / max " + fmtVal(s, d.max) + " / current " + fmtVal(s, d.current) +
+        (before ? "" : " (from " + fmtTime(d.points[0].t, withDate) + ")"));
+      info.appendChild(line);
+      if (d && d.before_error) {
+        info.appendChild(el("span", { class: "bad" }, " warning: earlier value unavailable (" + d.before_error + ")"));
+      }
+      row.appendChild(info);
+      box.appendChild(row);
+    });
+  }
+  function renderTexts() {
+    var box = $("texts");
+    box.textContent = "";
+    order.forEach(function (k) {
+      var s = series[k];
+      if ((s.status !== "ok" && s.status !== "unchanged") || s.data.type !== "text") return;
+      var shown = s.data.points.slice(-20);
+      box.appendChild(el("h3", null, s.name + " (latest " + shown.length + ")"));
+      var tbl = el("table");
+      shown.reverse().forEach(function (p) {
+        var tr = el("tr");
+        tr.appendChild(el("th", null, fmtTime(p.t, true)));
+        tr.appendChild(el("td", null, p.v == null ? "-" : String(p.v)));
+        tbl.appendChild(tr);
+      });
+      var b = s.data.before;
+      if (b) {
+        var tb = el("tr");
+        tb.appendChild(el("th", null, fmtTime(b.t, true)));
+        tb.appendChild(el("td", null, (b.v == null ? "-" : String(b.v)) + "  (before this window)"));
+        tbl.appendChild(tb);
+      }
+      box.appendChild(tbl);
+    });
+  }
+
+  // ---- theme, size, init ----------------------------------------------
+  function setTheme(t) {
+    theme = t === "dark" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", theme);
+    renderChips(); render();
+  }
+  var lastSize = "";
+  function reportSize() {
+    var h = Math.ceil(document.body.getBoundingClientRect().height);
+    var w = Math.ceil(document.body.scrollWidth);
+    var key = w + "x" + h;
+    if (initialized && key !== lastSize) { lastSize = key; notify("ui/notifications/size-changed", { width: w, height: h }); }
+  }
+  var lastW = 0;
+  new ResizeObserver(function () {
+    var w = $("plot").clientWidth;
+    if (w !== lastW) { lastW = w; renderChart(); }
+    reportSize();
+  }).observe(document.body);
+
+  var mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  theme = mq && mq.matches ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", theme);
+  renderRanges();
+  render();
+
+  var hostTimer = setTimeout(function () {
+    if (initialized) return;
+    var h = $("host");
+    h.hidden = false;
+    h.textContent = "This view needs an MCP Apps host.";
+  }, 5000);
+
+  request("ui/initialize", {
+    protocolVersion: "2026-01-26",
+    appInfo: { name: "indigo-history", version: "1" },
+    appCapabilities: {}
+  }).then(function (res) {
+    clearTimeout(hostTimer);
+    initialized = true;
+    $("host").hidden = true;
+    var ctx = (res && res.hostContext) || {};
+    if (ctx.theme) setTheme(ctx.theme);
+    notify("ui/notifications/initialized", {});
+    reportSize();
+  }, function (e) {
+    // Timed out after 20s with no host reply: the 5s notice already shows.
+    var h = $("host");
+    h.hidden = false;
+    h.textContent = "This view needs an MCP Apps host (" + e.message + ").";
+  });
+})();
+</script>
+</body>
+</html>

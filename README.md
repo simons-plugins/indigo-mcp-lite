@@ -25,6 +25,14 @@ Two things have no built-in equivalent and are lost on 2026.1+: `device_set_whit
 
 The built-in server sees only objects with Remote Display turned on (on the object and its folder). If you need lite's view of unpublished objects, or one of the two capabilities above, turn on the **Legacy tools** plugin preference (Plugins → Indigo MCP Lite → Configure…) and restart the plugin: lite then registers all 89 tools again, as it does before Indigo 2026.1.
 
+## History chart (MCP Apps)
+
+`query_sql_logger` advertises an interactive history chart (time-range picker, overlaid columns,
+hover values; several columns of one device can be requested in one call via `columns`) using the MCP Apps extension (`ui://indigo-mcp-lite/history`). Hosts that support
+MCP Apps, such as Claude Desktop and claude.ai, render it in a sandboxed iframe under the tool
+result. Other clients ignore the extra `_meta` and read the same JSON result. Design and rules:
+[ADR-0004](docs/adr/0004-mcp-apps-views-on-lite-tools.md).
+
 ## Server requirements
 
 - **Indigo Domotics**: 2024.2 or later
@@ -285,7 +293,7 @@ If `mcp-remote` isn't yet cached locally, `npx -y mcp-remote ...` has to fetch t
 | Tool | Description |
 |------|-------------|
 | `list_sql_logger_columns` | List the SQL Logger history columns (name + type) recorded for one device — the valid `column` values for query_sql_logger. Errors if the device has no history table. |
-| `query_sql_logger` | Query Indigo SQL Logger history for one device + column over a time range. Returns time-bucketed points plus min/max/current. Text columns return the latest string value per bucket and null min/max (no arithmetic on text). Differs from query_event_log (narrated events); SQL Logger is a per-device-column time series. Use find_devices / list_devices for device IDs and list_sql_logger_columns for valid column names. |
+| `query_sql_logger` | Query Indigo SQL Logger history for one device and one or more columns over a time range. Returns time-bucketed points plus min/max/current, and `before`: the last value recorded before the window ({t, v}, or null), since SQL Logger only writes on change. Text columns return the latest string value per bucket and null min/max (no arithmetic on text). To compare columns of the same device, pass several `columns` in ONE call. Differs from query_event_log (narrated events); SQL Logger is a per-device-column time series. Use find_devices / list_devices for device IDs and list_sql_logger_columns for valid column names. |
 
 ### System tools (7)
 
