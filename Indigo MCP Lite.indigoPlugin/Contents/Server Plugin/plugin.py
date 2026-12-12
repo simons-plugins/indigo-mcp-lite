@@ -20,7 +20,7 @@ from mcp_handler import MCPHandler
 # tools answers, and — more importantly — the three places a
 # plausible-looking answer is actually incomplete.
 SERVER_INSTRUCTIONS = """\
-Indigo home automation (indigodomo.com). Tools fall into four groups:
+Indigo home automation (indigodomo.com). Tools fall into these groups:
 
 - LOOKUP — what exists: devices, variables, action groups, triggers,
   schedules, folders, plugins. find_devices searches by name/room/type.

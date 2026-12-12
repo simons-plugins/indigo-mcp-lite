@@ -25,15 +25,29 @@
 
   // ---- auth -------------------------------------------------------------
   var apiKey = "";
+  var keyFromUrl = false;
   try {
     var cfg = window.INDIGO_CONFIG;
     if (cfg && typeof cfg.apiKey === "string" && cfg.apiKey) apiKey = cfg.apiKey;
     if (!apiKey) {
       var q = new URLSearchParams(window.location.search).get("api-key");
-      if (q) apiKey = q;
+      if (q) { apiKey = q; keyFromUrl = true; }
     }
   } catch (e) { /* no key: rely on the signed-in session */ }
 
+  // Shown inside another page, buttons are off (clickjacking). Reads still work.
+  var framed;
+  try { framed = window.top !== window.self; } catch (e) { framed = true; }
+
+  var MAX_CHARTS = 24, MAX_MARKS = 300, MAX_BUTTONS = 60, MAX_INFLIGHT = 3;
+  var TOO_MANY = "too many live elements on this page";
+  var FRAMED_MSG = "buttons are disabled when the page is shown inside another page";
+
+  function briefValidation(v) {
+    var t = "";
+    try { t = typeof v === "string" ? v : JSON.stringify(v); } catch (e) { return ""; }
+    return t.length > 120 ? t.slice(0, 117) + "..." : t;
+  }
   function api(method, path, body) {
     var headers = {};
     if (apiKey) headers.Authorization = "Bearer " + apiKey;
@@ -45,19 +59,29 @@
     var ctl = new AbortController();
     init.signal = ctl.signal;
     var timer = setTimeout(function () { ctl.abort(); }, TIMEOUT_MS);
+    // One rejection handler covers both fetch() and the body read; the
+    // timer is cleared on every path.
     return fetch(path, init).then(function (res) {
-      return res.text().then(function (text) {
-        clearTimeout(timer);
-        if (res.status === 401 || res.status === 403) throw new Error("not signed in");
-        var data = null, parsed = true;
-        try { data = text ? JSON.parse(text) : null; } catch (e) { parsed = false; }
-        if (!res.ok) {
-          var detail = parsed && data && typeof data.error === "string" ? ": " + data.error : "";
-          throw new Error("HTTP " + res.status + detail);
+      return res.text().then(function (text) { return { res: res, text: text }; });
+    }).then(function (r) {
+      clearTimeout(timer);
+      var res = r.res, text = r.text;
+      if (res.status === 401 || res.status === 403) throw new Error("not signed in");
+      var data = null, parsed = true;
+      try { data = text ? JSON.parse(text) : null; } catch (e) { parsed = false; }
+      var isObj = parsed && data && typeof data === "object";
+      if (!res.ok) {
+        var detail = "";
+        if (isObj && typeof data.error === "string" && data.error) detail = ": " + data.error;
+        if (isObj && data.validationErrors) {
+          var v = briefValidation(data.validationErrors);
+          if (v) detail += (detail ? " " : ": ") + "(" + v + ")";
         }
-        if (!parsed) throw new Error(res.redirected ? "not signed in" : "unexpected non-JSON response");
-        return data;
-      });
+        throw new Error("HTTP " + res.status + detail);
+      }
+      if (!parsed) throw new Error(res.redirected ? "not signed in" : "unexpected non-JSON response");
+      if (isObj && typeof data.error === "string" && data.error) throw new Error(data.error);
+      return data;
     }, function (e) {
       clearTimeout(timer);
       throw new Error(e && e.name === "AbortError" ? "timed out" : "network error");
@@ -84,20 +108,55 @@
   function hhmm(ms) {
     return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   }
+  var warnings = new Map();   // key -> count of chart series without an earlier value
+  var statusHost = null, statusBar = null;
+  function importantStyle(el, props) {
+    Object.keys(props).forEach(function (k) { el.style.setProperty(k, props[k], "important"); });
+  }
+  function ensureStatus() {
+    if (statusHost) return;
+    statusHost = document.createElement("div");
+    importantStyle(statusHost, {
+      display: "block", position: "fixed", left: "8px", right: "8px",
+      bottom: "calc(8px + env(safe-area-inset-bottom, 0px))", "z-index": "2147483647",
+      margin: "0", padding: "0", opacity: "1", visibility: "visible", transform: "none",
+      "pointer-events": "none", width: "auto", height: "auto", "max-width": "none",
+      overflow: "visible", filter: "none", clip: "auto", "clip-path": "none"
+    });
+    var root = statusHost.attachShadow({ mode: "closed" });
+    statusBar = document.createElement("div");
+    statusBar.className = "lite-status";
+    statusBar.setAttribute("role", "status");
+    importantStyle(statusBar, {
+      padding: "6px 10px", "border-radius": "6px", background: "#b3261e", color: "#fff",
+      font: "13px/1.3 -apple-system, system-ui, sans-serif"
+    });
+    root.appendChild(statusBar);
+  }
   function updateStatus() {
-    if (!failures.size) {
-      if (statusEl && statusEl.parentNode) statusEl.parentNode.removeChild(statusEl);
+    var parts = [];
+    if (failures.size) {
+      var n = failures.size;
+      parts.push(n + (n === 1 ? " item is" : " items are") + " not updating: " + failures.values().next().value);
+    }
+    var w = 0;
+    warnings.forEach(function (c) { w += c; });
+    if (w) parts.push(w + (w === 1 ? " chart series has" : " chart series have") + " no earlier value");
+    if (!parts.length) {
+      if (statusHost && statusHost.parentNode) statusHost.parentNode.removeChild(statusHost);
       return;
     }
-    if (!statusEl) {
-      statusEl = document.createElement("div");
-      statusEl.className = "lite-status";
-      statusEl.setAttribute("role", "status");
-    }
-    var first = failures.values().next().value;
-    var n = failures.size;
-    statusEl.textContent = n + (n === 1 ? " item is" : " items are") + " not updating: " + first;
-    if (!statusEl.parentNode) document.body.appendChild(statusEl);
+    ensureStatus();
+    statusBar.textContent = parts.join(" \u00b7 ");
+    if (!statusHost.parentNode) document.documentElement.appendChild(statusHost);
+  }
+  function setWarning(key, count, text) {
+    warnings.set(key, count);
+    warnOnce(text);
+    updateStatus();
+  }
+  function clearWarning(key) {
+    if (warnings.delete(key)) updateStatus();
   }
   function setFailure(key, reason) {
     failures.set(key, reason);
@@ -140,6 +199,19 @@
     }
     setFailure(s.key, reason);
   }
+  function markTrouble(el, raw, shown, reason) {
+    // The device answered but reports trouble: show the value it carries, not as current.
+    var s = stateOf(el);
+    if (s.title0 === undefined) s.title0 = el.getAttribute("title");
+    s.loaded = true;
+    el.textContent = shown;
+    if (raw === null || raw === undefined) el.setAttribute("data-indigo-value", "");
+    else el.setAttribute("data-indigo-value", typeof raw === "object" ? JSON.stringify(raw) : String(raw));
+    el.classList.add("lite-stale");
+    el.setAttribute("data-indigo-error", reason);
+    el.setAttribute("title", "Not current (" + reason + "). Value is the last one the device reported.");
+    setFailure(s.key, reason);
+  }
   function show(v) {
     if (v === null || v === undefined) return "—";
     return typeof v === "object" ? JSON.stringify(v) : String(v);
@@ -154,15 +226,20 @@
     return api("GET", "/v2/api/indigo.devices/" + d.id).then(function (dev) {
       if (seq !== d.seq) return;
       var states = dev && typeof dev === "object" ? dev.states : null;
+      var trouble = "";
+      if (dev && typeof dev.errorState === "string" && dev.errorState !== "") trouble = "device " + d.id + " reports: " + dev.errorState;
+      else if (dev && dev.enabled === false) trouble = "device " + d.id + " is disabled";
       d.marks.forEach(function (m) {
         if (!states || typeof states !== "object") { markBad(m.el, "device " + d.id + " returned no states"); return; }
         if (!has(states, m.key)) { markBad(m.el, "device " + d.id + " has no state '" + m.key + "'"); return; }
         var raw = states[m.key], ui = states[m.key + ".ui"];
-        markOk(m.el, raw, typeof ui === "string" && ui !== "" ? ui : show(raw));
+        var shown = typeof ui === "string" && ui !== "" ? ui : show(raw);
+        if (trouble) markTrouble(m.el, raw, shown, trouble);
+        else markOk(m.el, raw, shown);
       });
     }, function (err) {
       if (seq !== d.seq) return;
-      var reason = err.message === "HTTP 404" ? "device " + d.id + " not found" : err.message;
+      var reason = /^HTTP 404/.test(err.message) ? "device " + d.id + " not found" : err.message;
       d.marks.forEach(function (m) { markBad(m.el, reason); });
     });
   }
@@ -177,7 +254,7 @@
       v.els.forEach(function (el) { markOk(el, obj.value, show(obj.value)); });
     }, function (err) {
       if (seq !== v.seq) return;
-      var reason = err.message === "HTTP 404" ? "variable " + v.id + " not found" : err.message;
+      var reason = /^HTTP 404/.test(err.message) ? "variable " + v.id + " not found" : err.message;
       v.els.forEach(function (el) { markBad(el, reason); });
     });
   }
@@ -187,8 +264,10 @@
   }
 
   function collectText() {
+    var marks = 0;
     var nodes = document.querySelectorAll("[data-indigo-state]");
     Array.prototype.forEach.call(nodes, function (el) {
+      if (++marks > MAX_MARKS) { markBad(el, TOO_MANY); return; }
       var spec = el.getAttribute("data-indigo-state") || "";
       var i = spec.indexOf(":");
       var id = i > 0 ? spec.slice(0, i).trim() : "";
@@ -199,6 +278,7 @@
     });
     nodes = document.querySelectorAll("[data-indigo-variable]");
     Array.prototype.forEach.call(nodes, function (el) {
+      if (++marks > MAX_MARKS) { markBad(el, TOO_MANY); return; }
       var id = (el.getAttribute("data-indigo-variable") || "").trim();
       if (!/^\d+$/.test(id)) { markBad(el, "bad data-indigo-variable '" + id + "'"); return; }
       var v = variables[id] || (variables[id] = { id: id, els: [], seq: 0 });
@@ -207,8 +287,17 @@
   }
 
   // ---- action buttons ---------------------------------------------------
+  var buttonsWired = 0;
+  function disableButton(btn, s, reason) {
+    btn.disabled = true;
+    btn.setAttribute("data-indigo-error", reason);
+    btn.setAttribute("title", reason);
+    setFailure(s.key, reason);
+  }
   function wireAction(btn) {
     var s = stateOf(btn);
+    if (framed) { disableButton(btn, s, FRAMED_MSG); return; }
+    if (++buttonsWired > MAX_BUTTONS) { disableButton(btn, s, TOO_MANY); return; }
     var verb = btn.getAttribute("data-indigo-action");
     var id = (btn.getAttribute("data-device") || "").trim();
     if (!has(COMMANDS, verb) || !/^\d+$/.test(id)) {
@@ -223,12 +312,16 @@
       btn.setAttribute("aria-busy", "true");
       btn.disabled = true;
       btn.removeAttribute("data-indigo-error");
+      btn.removeAttribute("data-indigo-sent");
       if (s.title0 !== undefined) restoreTitle(btn, s);
       clearFailure(s.key);
       api("POST", "/v2/api/command", { message: COMMANDS[verb], objectId: parseInt(id, 10) }).then(function (reply) {
         if (reply && typeof reply === "object" && (reply.error || reply.success === false)) {
           throw new Error(String(reply.error || "command refused"));
         }
+        btn.setAttribute("data-indigo-sent", "1");
+        if (s.sentTimer) clearTimeout(s.sentTimer);
+        s.sentTimer = setTimeout(function () { btn.removeAttribute("data-indigo-sent"); }, 2000);
         refreshDevice(id);
         setTimeout(function () { refreshDevice(id); }, AFTER_COMMAND_MS);
       }).then(null, function (err) {
@@ -364,17 +457,44 @@
     el.appendChild(c.legend);
   }
 
-  function queryChart(c) {
-    if (c.cfgErr) return Promise.resolve();
-    var seq = ++c.seq;
-    c.loading = true;
+  var groups = {};
+  var queue = [];
+  var inflight = 0;
+  function pump() {
+    while (inflight < MAX_INFLIGHT && queue.length) {
+      inflight++;
+      queue.shift()().then(function () { inflight--; pump(); });
+    }
+  }
+  function groupFor(c) {
+    var cols = c.columns.slice().sort(function (x, y) {
+      x = x.toLowerCase(); y = y.toLowerCase();
+      return x < y ? -1 : (x > y ? 1 : 0);
+    });
+    var key = c.deviceId + "|" + cols.map(function (x) { return x.toLowerCase(); }).join(",") + "|" + c.range;
+    var g = groups[key];
+    if (!g) g = groups[key] = { deviceId: c.deviceId, columns: cols, range: c.range, charts: [], busy: false };
+    g.charts.push(c);
+    c.group = g;
+  }
+  function queryGroup(g) {
+    if (g.busy) return;
+    g.busy = true;
+    g.charts.forEach(function (c) { c.loading = true; });
+    queue.push(function () { return runGroup(g); });
+    pump();
+  }
+  function runGroup(g) {
     var sentAt = Math.floor(Date.now() / 1000);
     var body = {
       jsonrpc: "2.0", id: ++rpcId, method: "tools/call",
-      params: { name: "query_sql_logger", arguments: { device_id: c.deviceId, columns: c.columns, time_range: c.range } }
+      params: {
+        name: "query_sql_logger",
+        arguments: { device_id: g.deviceId, columns: g.columns, time_range: g.range },
+        _meta: { "lite-page": true }
+      }
     };
     return api("POST", MCP_PATH, body).then(function (rpc) {
-      if (seq !== c.seq) return;
       if (!rpc || typeof rpc !== "object") throw new Error("unexpected reply");
       if (rpc.error) throw new Error(String(rpc.error.message || "request failed"));
       var res = rpc.result;
@@ -388,23 +508,30 @@
       var data;
       try { data = JSON.parse(text); } catch (e) { throw new Error("could not parse history reply"); }
       if (!data || !Array.isArray(data.series)) throw new Error("unexpected reply (no series)");
-      c.data = data;
-      c.win = { t1: sentAt, t0: sentAt - RANGE_SECONDS[c.range], range: c.range };
-      c.goodAt = Date.now();
-      c.err = null;
+      g.charts.forEach(function (c) {
+        c.data = data;
+        c.win = { t1: sentAt, t0: sentAt - RANGE_SECONDS[g.range], range: g.range };
+        c.goodAt = Date.now();
+        c.err = null;
+      });
     }).then(null, function (err) {
-      if (seq !== c.seq) return;
-      c.err = err.message;
+      g.charts.forEach(function (c) { c.err = err.message; });
     }).then(function () {
-      if (seq !== c.seq) return;
-      c.loading = false;
-      applyChartStatus(c);
-      drawChart(c);
+      g.busy = false;
+      g.charts.forEach(function (c) {
+        c.loading = false;
+        applyChartStatus(c);
+        drawChart(c);
+      });
     });
   }
   function applyChartStatus(c) {
     var el = c.el;
-    var failedCols = c.data && c.data.series.filter(function (e) { return e && e.error; }).length;
+    var model = c.data ? seriesModel(c) : [];
+    var failedCols = model.filter(function (m) { return m.err; }).length;
+    var warnCols = model.filter(function (m) { return !m.err && m.d.before_error; }).length;
+    if (warnCols) setWarning(c.key, warnCols, "chart series have no earlier value (before_error)");
+    else clearWarning(c.key);
     if (c.err) {
       el.setAttribute("data-indigo-error", c.err);
       el.classList.toggle("lite-stale", !!c.data);
@@ -622,26 +749,33 @@
 
   function startCharts() {
     var nodes = document.querySelectorAll("[data-indigo-chart]");
+    var wired = 0;
     Array.prototype.forEach.call(nodes, function (el) {
+      if (++wired > MAX_CHARTS) {
+        el.setAttribute("data-indigo-error", TOO_MANY);
+        setFailure(stateOf(el).key, TOO_MANY);
+        return;
+      }
       var c = parseChart(el);
       buildChartDom(c);
       charts.push(c);
       if (c.cfgErr) { applyCfgError(c); drawChart(c); return; }
+      groupFor(c);
       drawChart(c);
       var ro = new ResizeObserver(function () {
         var w = c.plot.clientWidth;
         if (w !== c.lastW) { c.lastW = w; drawChart(c); }
       });
       ro.observe(el);
-      queryChart(c);
     });
+    Object.keys(groups).forEach(function (k) { queryGroup(groups[k]); });
   }
   function applyCfgError(c) {
     c.el.setAttribute("data-indigo-error", c.cfgErr);
     setFailure(c.key, "chart: " + c.cfgErr);
   }
   function refreshCharts() {
-    charts.forEach(function (c) { queryChart(c); });
+    Object.keys(groups).forEach(function (k) { queryGroup(groups[k]); });
   }
 
   // ---- default styling (classes only, zero specificity so page CSS wins) --
@@ -652,11 +786,27 @@
       ":where(.lite-legend){display:flex;flex-wrap:wrap;gap:2px 14px;font-size:.85em;margin-top:4px}" +
       ":where(.lite-legend-item){white-space:normal}" +
       ":where([data-indigo-error].lite-legend-item,.lite-chart-msg[data-indigo-error]){color:#d33}" +
-      ":where(button[data-indigo-error]){outline:2px solid #d33}" +
-      ":where(.lite-status){position:fixed;left:8px;right:8px;bottom:calc(8px + env(safe-area-inset-bottom,0px));" +
-      "z-index:2147483647;padding:6px 10px;border-radius:6px;background:#b3261e;color:#fff;" +
-      "font:13px/1.3 -apple-system,system-ui,sans-serif;pointer-events:none}";
+      ":where(button[data-indigo-error]){outline:2px solid #d33}";
     document.head.appendChild(st);
+  }
+
+  // ---- page-to-page links: carry a URL-supplied key to same-folder pages ----
+  // The only navigation this runtime may cause. The target is built from the
+  // href attribute alone, and only when it starts with the pages folder.
+  if (keyFromUrl) {
+    document.addEventListener("click", function (ev) {
+      if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+      var a = ev.target && ev.target.closest ? ev.target.closest("a") : null;
+      if (!a) return;
+      var href = a.getAttribute("href");
+      if (typeof href !== "string" || href.indexOf("/static/pages/") !== 0) return;
+      var h = href.indexOf("#");
+      var path = h < 0 ? href : href.slice(0, h);
+      var frag = h < 0 ? "" : href.slice(h);
+      if (path.indexOf("api-key=") >= 0) return;
+      ev.preventDefault();
+      window.location.assign(path + (path.indexOf("?") < 0 ? "?" : "&") + "api-key=" + encodeURIComponent(apiKey) + frag);
+    });
   }
 
   // ---- start ------------------------------------------------------------

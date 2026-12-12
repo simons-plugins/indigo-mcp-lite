@@ -88,6 +88,11 @@ ACTIONS = ("on", "off", "toggle")
 MAX_COLUMNS = 8
 MAX_ID = 2 ** 32 - 1
 
+# Per-page caps on live marks (the runtime polls for each one).
+MAX_CHARTS = 24
+MAX_VALUE_MARKS = 300  # data-indigo-state plus data-indigo-variable
+MAX_ACTIONS = 60
+
 _ATTR_NAME_RE = re.compile(r"[a-z][a-z0-9:_-]*")
 # Another page in the pages folder, or a fragment. Nothing looser: browsers strip
 # tabs and newlines from URLs, so "/<tab>/host" would otherwise become "//host".
@@ -120,6 +125,11 @@ def check_name(name):
 def check_meta(title, description, icon):
     """Problems with title/description/icon (all optional except title)."""
     problems = []
+    for label, value in (("title", title), ("description", description), ("icon", icon)):
+        if isinstance(value, str) and _unencodable(value):
+            problems.append(_SURROGATE_PROBLEM.format(where=label))
+    if problems:
+        return problems
     if not isinstance(title, str) or not title.strip():
         problems.append("title is required: a short non-empty string")
     elif len(title) > MAX_TITLE or _has_control(title):
@@ -133,6 +143,18 @@ def check_meta(title, description, icon):
             problems.append(f"icon must be an SF Symbol name of lowercase letters, digits and dots "
                             f"(e.g. {DEFAULT_ICON!r}); got {str(icon)[:40]!r}")
     return problems
+
+
+def _unencodable(text):
+    """True when ``text`` cannot be written as UTF-8 (an unpaired surrogate)."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+_SURROGATE_PROBLEM = "{where} contains an invalid character (unpaired surrogate)"
 
 
 def _has_control(text):
@@ -397,7 +419,9 @@ def check_fragment(fragment):
     problems = []
     if not isinstance(fragment, str) or not fragment.strip():
         return ["html is required: a non-empty body fragment"], []
-    if len(fragment.encode("utf-8", "surrogatepass")) > MAX_FRAGMENT_BYTES:
+    if _unencodable(fragment):
+        return [_SURROGATE_PROBLEM.format(where="html")], []
+    if len(fragment.encode("utf-8")) > MAX_FRAGMENT_BYTES:
         return [f"html is larger than the {MAX_FRAGMENT_BYTES // 1024} KB limit"], []
     checker = _Checker()
     try:
@@ -408,11 +432,25 @@ def check_fragment(fragment):
         return [f"html could not be parsed ({type(exc).__name__}: {exc})"], []
     checker.finish()
     problems.extend(checker.problems)
+    problems.extend(_mark_cap_problems(checker.marks))
     openers = len(_OPENER_RE.findall(fragment))
     if openers != checker.events and not checker.attr_lt:
         problems.append("the html has a malformed or unterminated tag (a '<' that does not start a complete "
                         "tag); write a literal less-than sign as &lt;")
     return problems, checker.marks
+
+
+def _mark_cap_problems(marks):
+    kinds = [m["kind"] for m in marks]
+    problems = []
+    for label, count, limit in (
+            ("data-indigo-chart", kinds.count("chart"), MAX_CHARTS),
+            ("data-indigo-state and data-indigo-variable", kinds.count("state") + kinds.count("variable"),
+             MAX_VALUE_MARKS),
+            ("data-indigo-action", kinds.count("action"), MAX_ACTIONS)):
+        if count > limit:
+            problems.append(f"too many {label} marks: {count} on one page, the limit is {limit}")
+    return problems
 
 
 def check_css_argument(css):
@@ -421,7 +459,9 @@ def check_css_argument(css):
         return []
     if not isinstance(css, str):
         return ["css must be a string"]
-    if len(css.encode("utf-8", "surrogatepass")) > MAX_CSS_BYTES:
+    if _unencodable(css):
+        return [_SURROGATE_PROBLEM.format(where="css")]
+    if len(css.encode("utf-8")) > MAX_CSS_BYTES:
         return [f"css is larger than the {MAX_CSS_BYTES // 1024} KB limit"]
     return check_css(css, "css")
 

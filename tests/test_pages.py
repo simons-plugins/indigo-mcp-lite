@@ -11,6 +11,7 @@ own ``except Exception`` guards cannot swallow it).
 import base64
 import hashlib
 import os
+import pathlib
 import re
 from types import SimpleNamespace
 
@@ -38,12 +39,13 @@ def _boom(what):
 
 
 class RelayDevice:
-    def __init__(self, dev_id, states=None, supports=True, subtype=""):
+    def __init__(self, dev_id, states=None, supports=True, subtype="", type_id="relay", owner_props=None):
         self.id = dev_id
+        self.ownerProps = owner_props if owner_props is not None else {}
         self.states = states if states is not None else {"onOffState": True, "sensorValue": 1.0}
         self.supportsOnState = supports
         self.subType = subtype
-        self.deviceTypeId = "relay"
+        self.deviceTypeId = type_id
 
 
 class NoKindDevice:
@@ -51,6 +53,7 @@ class NoKindDevice:
     id = 99
     states = {"onOffState": True}
     supportsOnState = True
+    ownerProps = {}
 
     @property
     def subType(self):
@@ -107,6 +110,7 @@ def ctx(tmp_path):
     store = PageStore(indigo_module=indigo, history_db_provider=lambda: history,
                       logger=log, runtime_provider=lambda: RUNTIME)
     folder = tmp_path / "Web Assets" / "static" / "pages"
+    folder.parent.mkdir(parents=True)  # a real install has Web Assets/static
     return SimpleNamespace(store=store, folder=folder, indigo=indigo, log=log, tmp=tmp_path, history=history)
 
 
@@ -196,7 +200,7 @@ def test_bad_names_are_refused_before_any_path_is_built(ctx, monkeypatch, name):
 
 
 def test_non_string_name_is_refused(ctx):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="name"):
         ctx.store.save(good(name=["a"]))
 
 
@@ -358,11 +362,11 @@ def test_action_on_a_lock_is_refused(ctx):
 
 
 def test_action_on_a_garage_controller_is_refused(ctx):
-    refused(ctx, "garage or door controller", html=_button(3))
+    refused(ctx, "it is a garage or door controller", html=_button(3))
 
 
 def test_action_on_a_door_controller_is_refused(ctx):
-    refused(ctx, "garage or door controller", html=_button(6))
+    refused(ctx, "it is a garage or door controller", html=_button(6))
 
 
 def test_action_on_a_device_whose_kind_cannot_be_read_is_refused(ctx):
@@ -371,12 +375,6 @@ def test_action_on_a_device_whose_kind_cannot_be_read_is_refused(ctx):
 
 def test_action_on_a_device_without_on_off_is_refused(ctx):
     refused(ctx, "does not support on/off", html=_button(4))
-
-
-def test_action_on_a_lock_class_with_empty_subtype_is_refused():
-    class LockDevice(RelayDevice):
-        pass
-    assert "lock" in action_refusal(LockDevice(1))
 
 
 def test_action_on_unknown_device_is_refused(ctx):
@@ -467,8 +465,7 @@ def test_title_description_and_icon_are_escaped_and_icon_is_validated(ctx):
     doc = _read(ctx)
     assert 'content="A &quot;b&quot; &lt;i&gt; &amp; c"' in doc
     assert "<title>A &quot;b&quot; &lt;i&gt; &amp; c</title>" in doc
-    refused_icon = pytest.raises(ValueError)
-    with refused_icon:
+    with pytest.raises(ValueError, match="icon"):
         save(ctx, name="other", icon='x" onload="y')
     with pytest.raises(ValueError, match="title"):
         save(ctx, name="other", title="t" * 61)
@@ -601,31 +598,34 @@ def test_list_ignores_files_that_are_not_lite_pages_at_all(ctx):
 
 def test_a_symlink_named_like_a_page_is_not_followed(ctx, tmp_path):
     save(ctx, name="real")
-    target = tmp_path / "elsewhere.html"
-    target.write_text("keep")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "lite-real.html"
+    target.write_text((ctx.folder / "lite-real.html").read_text())  # a genuine lite page, elsewhere
+    before = target.read_text()
     (ctx.folder / "lite-link.html").symlink_to(target)
-    with pytest.raises(ValueError, match="not a page saved by this plugin"):
-        save(ctx, name="link")
-    with pytest.raises(ValueError, match="not a page saved by this plugin"):
-        ctx.store.delete({"name": "link"})
-    assert target.read_text() == "keep"
+    for call in (lambda: save(ctx, name="link"), lambda: ctx.store.get({"name": "link"}),
+                 lambda: ctx.store.delete({"name": "link"})):
+        with pytest.raises(ValueError, match="not a page saved by this plugin"):
+            call()
+    assert target.read_text() == before
 
 
 # -- list / get / delete degradation ----------------------------------------------------------
 
 
 def test_list_with_only_the_pages_folder_missing_is_an_empty_list(ctx):
-    (ctx.tmp / "Web Assets" / "static").mkdir(parents=True)
-    assert ctx.store.list({}) == {"pages": [], "total_count": 0, "unreadable": []}
+    assert ctx.store.list({}) == {"pages": [], "total_count": 0, "unreadable": [],
+                                  "note": "no page has been saved yet"}
 
 
 def test_list_with_the_static_folder_missing_is_a_failed_call_not_an_empty_list(ctx):
+    ctx.folder.parent.rmdir()
     with pytest.raises(ValueError, match="web folder cannot be found"):
         ctx.store.list({})
 
 
 def test_get_and_delete_with_only_the_pages_folder_missing_say_the_page_does_not_exist(ctx):
-    (ctx.tmp / "Web Assets" / "static").mkdir(parents=True)
     for verb in (ctx.store.get, ctx.store.delete):
         with pytest.raises(ValueError, match="no saved page named 'nope'") as exc:
             verb({"name": "nope"})
@@ -697,7 +697,8 @@ def _raise_runtime():
 
 
 def test_refresh_rerenders_a_page_with_an_old_runtime(ctx):
-    save(ctx, css=".a{color:red}", description="d", icon="flame", html="<p>keep</p>")
+    save(ctx, css=".a{color:red}", title='A "b" & c', description='the <kitchen> & "more"', icon="flame",
+         html="<p>keep</p>")
     ctx.store._runtime_provider = lambda: NEW_RUNTIME
     summary = ctx.store.refresh()
     assert summary["refreshed"] == ["lite-kitchen.html"]
@@ -705,7 +706,8 @@ def test_refresh_rerenders_a_page_with_an_old_runtime(ctx):
     assert doc.split("<script>", 1)[1].rsplit("</script>", 1)[0] == NEW_RUNTIME
     assert pages.csp_hash(NEW_RUNTIME) in doc and pages.csp_hash(RUNTIME) not in doc
     got = ctx.store.get({"name": "kitchen"})
-    assert (got["html"], got["css"], got["description"], got["icon"]) == ("<p>keep</p>", ".a{color:red}", "d", "flame")
+    assert (got["html"], got["css"], got["title"], got["description"], got["icon"]) == (
+        "<p>keep</p>", ".a{color:red}", 'A "b" & c', 'the <kitchen> & "more"', "flame")
 
 
 def test_refresh_leaves_a_current_page_alone(ctx, monkeypatch):
@@ -906,3 +908,641 @@ def test_register_passes_the_setting_through_to_save_page(tmp_path):
     with pytest.raises(ValueError) as exc:
         handlers["save_page"](**good(html=_button(2)))
     assert "allowPageLockButtons" not in str(exc.value)
+    assert "lite-pages.js" in str(exc.value)
+
+
+# =============================================================================
+# Review fix pass
+# =============================================================================
+
+BUNDLE = pathlib.Path(__file__).parent.parent / "Indigo MCP Lite.indigoPlugin"
+
+
+# -- B2: the CSP is exactly the agreed policy --------------------------------------
+
+
+def test_csp_is_exactly_the_agreed_policy(ctx):
+    save(ctx)
+    doc = _read(ctx)
+    match = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)">', doc)
+    assert match, doc[:400]
+    digest = pages.csp_hash(RUNTIME)
+    assert match.group(1) == (
+        f"default-src 'none'; script-src 'sha256-{digest}'; style-src 'unsafe-inline'; "
+        "connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'")
+    position = doc.index(match.group(0))
+    assert position < doc.index(pages.MARKER)
+    assert position < doc.index("<style>")
+    assert position < doc.index("<body>")
+    assert position < doc.index("<title>")
+
+
+# -- A2 / B3: the temp file ---------------------------------------------------------
+
+
+def test_save_never_writes_through_a_symlinked_temp_file(ctx, tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("KEEP")
+    ctx.folder.mkdir(parents=True)
+    for predictable in ("lite-kitchen.html.tmp", ".lite-kitchen.html.tmp", "lite-kitchen.tmp", ".lite-.tmp",
+                        ".lite-kitchen.tmp", "lite-kitchen.html~"):
+        (ctx.folder / predictable).symlink_to(outside)
+    save(ctx)
+    assert outside.read_text() == "KEEP"
+    assert "Hi" in _read(ctx)
+
+
+def test_a_stale_temp_file_is_left_alone_and_does_not_break_a_save(ctx):
+    ctx.folder.mkdir(parents=True)
+    stale = ctx.folder / ".lite-stale.tmp"
+    stale.write_text("old")
+    save(ctx)
+    assert stale.read_text() == "old"
+    assert sorted(p.name for p in ctx.folder.iterdir()) == [".lite-stale.tmp", "lite-kitchen.html"]
+
+
+def test_the_temp_file_is_made_with_mkstemp_in_the_pages_folder(ctx, monkeypatch):
+    seen = {}
+    real = pages.tempfile.mkstemp
+
+    def spy(**kwargs):
+        seen.update(kwargs)
+        return real(**kwargs)
+    monkeypatch.setattr(pages.tempfile, "mkstemp", spy)
+    save(ctx)
+    assert seen["dir"] == str(ctx.folder) and seen["prefix"] == ".lite-" and seen["suffix"] == ".tmp"
+
+
+def test_the_temp_file_is_removed_on_any_exception_not_only_oserror(ctx, monkeypatch):
+    save(ctx)
+    monkeypatch.setattr(os, "replace", _boom("replace"))
+    with pytest.raises(_MustNotBeCalled):
+        save(ctx, html="<p>new</p>")
+    assert [p.name for p in ctx.folder.iterdir()] == ["lite-kitchen.html"]
+    assert "Hi" in _read(ctx)
+
+
+# -- A3 / B9: unencodable text ------------------------------------------------------
+
+
+@pytest.mark.parametrize("over,where", [
+    ({"html": "<p>\ud800</p>"}, "html"),
+    ({"css": ".a{content:'\udc00'}"}, "css"),
+    ({"title": "bad \ud800 title"}, "title"),
+    ({"description": "bad \ud800"}, "description"),
+])
+def test_unpaired_surrogates_are_refused_and_nothing_is_written(ctx, over, where):
+    msg = refused(ctx, "invalid character (unpaired surrogate)", **over)
+    assert where in msg
+
+
+# -- A4 / B8: folders ----------------------------------------------------------------
+
+
+def test_save_refuses_when_the_static_folder_is_missing_and_creates_nothing(ctx):
+    ctx.folder.parent.rmdir()
+    with pytest.raises(ValueError, match="Indigo web folder cannot be found"):
+        save(ctx)
+    assert not ctx.folder.parent.exists()
+    assert not ctx.folder.exists()
+
+
+def test_save_creates_only_the_final_pages_folder(ctx, monkeypatch):
+    made = []
+    real_makedirs, real_mkdir = os.makedirs, os.mkdir
+    monkeypatch.setattr(os, "makedirs", lambda *a, **k: (made.append(("makedirs", a)), real_makedirs(*a, **k)))
+    monkeypatch.setattr(os, "mkdir", lambda *a, **k: (made.append(("mkdir", a)), real_mkdir(*a, **k)))
+    save(ctx)
+    assert made == [("mkdir", (str(ctx.folder),))]
+
+
+def test_a_pages_path_that_is_a_regular_file_is_a_failed_call_for_every_tool(ctx):
+    ctx.folder.write_text("not a folder")
+    for call in (lambda: ctx.store.list({}), lambda: ctx.store.get({"name": "kitchen"}),
+                 lambda: ctx.store.delete({"name": "kitchen"}), lambda: save(ctx)):
+        with pytest.raises(ValueError, match="not a folder"):
+            call()
+    assert ctx.folder.read_text() == "not a folder"
+
+
+def test_a_stat_failure_other_than_not_found_is_a_failed_call(ctx, monkeypatch):
+    real = os.stat
+
+    def flaky(path, *a, **k):
+        if str(path) == str(ctx.folder):
+            raise PermissionError("denied")
+        return real(path, *a, **k)
+    monkeypatch.setattr(os, "stat", flaky)
+    with pytest.raises(ValueError, match="cannot be checked"):
+        ctx.store.list({})
+
+
+def test_save_refuses_to_replace_an_unreadable_file(ctx):
+    save(ctx)
+    path = ctx.folder / "lite-kitchen.html"
+    before = path.read_bytes()
+    path.chmod(0)
+    try:
+        with pytest.raises(ValueError, match="cannot be read"):
+            save(ctx, html="<p>new</p>")
+    finally:
+        path.chmod(0o644)
+    assert path.read_bytes() == before
+
+
+def test_get_unreadable_is_not_reported_as_missing(ctx):
+    save(ctx)
+    path = ctx.folder / "lite-kitchen.html"
+    path.chmod(0)
+    try:
+        with pytest.raises(ValueError) as exc:
+            ctx.store.get({"name": "kitchen"})
+    finally:
+        path.chmod(0o644)
+    assert "cannot be read" in str(exc.value) and "no saved page" not in str(exc.value)
+
+
+def test_delete_unreadable_is_not_reported_as_missing_and_deletes_nothing(ctx):
+    save(ctx)
+    path = ctx.folder / "lite-kitchen.html"
+    path.chmod(0)
+    try:
+        with pytest.raises(ValueError) as exc:
+            ctx.store.delete({"name": "kitchen"})
+    finally:
+        path.chmod(0o644)
+    assert "cannot be read" in str(exc.value) and "no saved page" not in str(exc.value)
+    assert path.exists()
+
+
+def test_empty_list_says_nothing_has_been_saved(ctx):
+    assert ctx.store.list({})["note"] == "no page has been saved yet"
+    ctx.folder.mkdir()
+    assert ctx.store.list({})["note"] == "no page has been saved yet"
+    save(ctx)
+    assert "note" not in ctx.store.list({})
+
+
+# -- A5 / B9: caps on marks ------------------------------------------------------------
+
+
+def _many(fragment, count):
+    return "".join(fragment for _ in range(count))
+
+
+def test_charts_are_capped_at_24(ctx):
+    save(ctx, html=_many(CHART, 24))
+    msg = refused_after_save(ctx, "limit is 24", html=_many(CHART, 25))
+    assert "data-indigo-chart" in msg and "25" in msg
+
+
+def test_state_and_variable_marks_are_capped_at_300_together(ctx):
+    save(ctx, html=_many('<span data-indigo-variable="10"></span>', 300))
+    msg = refused_after_save(ctx, "limit is 300", html=_many('<span data-indigo-variable="10"></span>', 150)
+                             + _many('<span data-indigo-state="1:onOffState"></span>', 151))
+    assert "301" in msg
+
+
+def test_action_buttons_are_capped_at_60(ctx):
+    save(ctx, html=_many(_button(1), 60))
+    msg = refused_after_save(ctx, "limit is 60", html=_many(_button(1), 61))
+    assert "data-indigo-action" in msg and "61" in msg
+
+
+def refused_after_save(ctx, needle, **over):
+    """Like ``refused`` for a folder that already holds a page: the refused
+    save must leave that page as it was."""
+    before = {p.name: p.read_bytes() for p in ctx.folder.iterdir()}
+    with pytest.raises(ValueError) as exc:
+        save(ctx, name="second", **over)
+    assert needle.lower() in str(exc.value).lower(), str(exc.value)
+    assert {p.name: p.read_bytes() for p in ctx.folder.iterdir()} == before
+    return str(exc.value)
+
+
+# -- A6: once per id ---------------------------------------------------------------------
+
+
+def test_a_missing_device_is_reported_once_however_many_marks_use_it(ctx):
+    msg = refused(ctx, "device 404 does not exist", html='<span data-indigo-state="404:a"></span>'
+                  '<span data-indigo-state="404:b"></span>' + _button(404) + CHART.replace('"1"', '"404"'))
+    assert msg.count("device 404 does not exist") == 1
+
+
+def test_a_missing_variable_is_reported_once(ctx):
+    msg = refused(ctx, "variable 11 does not exist", html=_many('<span data-indigo-variable="11"></span>', 3))
+    assert msg.count("variable 11 does not exist") == 1
+
+
+def test_a_failed_device_lookup_is_reported_once(ctx):
+    ctx.indigo.devices = _BrokenCollection()
+    msg = refused(ctx, "lookup itself failed", html=_many('<span data-indigo-state="1:onOffState"></span>', 3))
+    assert msg.count("could not check device 1") == 1
+
+
+def test_a_failed_variable_lookup_is_reported_once(ctx):
+    ctx.indigo.variables = _BrokenCollection()
+    msg = refused(ctx, "lookup itself failed", html=_many('<span data-indigo-variable="10"></span>', 3))
+    assert msg.count("could not check variable 10") == 1
+
+
+# -- A7: the history provider raising ---------------------------------------------------------
+
+
+def test_a_raising_history_provider_is_a_friendly_failed_call(ctx):
+    def provider():
+        raise RuntimeError("provider exploded")
+    store = PageStore(indigo_module=ctx.indigo, history_db_provider=provider, runtime_provider=lambda: RUNTIME)
+    with pytest.raises(ValueError) as exc:
+        store.save(good(html=_many(CHART, 2)))
+    text = str(exc.value)
+    assert "SQL Logger history could not be opened" in text and "provider exploded" in text
+    assert text.count("SQL Logger history could not be opened") == 1
+    assert not ctx.folder.exists()
+
+
+# -- A1 / B7: lock and door detection ----------------------------------------------------------
+
+
+def _dev(type_id="", subtype="", owner=None, **extra):
+    dev = RelayDevice(1, subtype=subtype, type_id=type_id, owner_props=owner)
+    for key, value in extra.items():
+        setattr(dev, key, value)
+    return dev
+
+
+@pytest.mark.parametrize("type_id", ["smartlock", "garageDoor", "frontDoorStrike", "alarmPartition", "blockHeater",
+                                     "clock", "outdoorPlug", "zwLockType", "gateRelay", "deadbolt", "myqOpener"])
+def test_the_plugin_does_not_guess_a_kind_from_a_device_type_id(type_id):
+    assert action_refusal(_dev(type_id=type_id, subtype="")) is None
+
+
+def test_the_plugin_does_not_guess_a_kind_from_the_class_name():
+    class NukiLockDevice(RelayDevice):
+        pass
+    assert action_refusal(NukiLockDevice(1)) is None
+
+
+@pytest.mark.parametrize("subtype,needle", [
+    ("Lock", "it is a lock"), (" lock ", "it is a lock"), ("LOCK", "it is a lock"),
+    ("Door Controller", "it is a garage or door controller"),
+    ("garage controller", "it is a garage or door controller"),
+    (" Garage Controller\n", "it is a garage or door controller"),
+])
+def test_indigos_own_subtypes_are_refused_whole_value_case_insensitively(subtype, needle):
+    why = action_refusal(_dev(subtype=subtype))
+    assert why and needle in why and "allowPageLockButtons" in why
+    assert action_refusal(_dev(subtype=subtype), allow_lock_buttons=True) is None
+
+
+@pytest.mark.parametrize("subtype", ["Padlock Sensor", "Lockout Relay", "Door Bell", "Garage Light", "Outlet",
+                                     "Switch", "Door Controllers", "Siren", ""])
+def test_a_subtype_that_merely_contains_a_word_is_allowed(subtype):
+    assert action_refusal(_dev(subtype=subtype)) is None
+
+
+def test_a_lock_only_via_the_is_lock_sub_type_property_is_refused():
+    why = action_refusal(_dev(type_id="relay", owner={"IsLockSubType": True}))
+    assert why and "it is a lock" in why and "allowPageLockButtons" in why
+    assert action_refusal(_dev(owner={"IsLockSubType": "false"})) is None
+    assert action_refusal(_dev(owner={"IsLockSubType": True}), allow_lock_buttons=True) is None
+
+
+def test_must_confirm_is_refused_wherever_it_is_set():
+    for kwargs in ({"owner": {"MCPMustConfirm": True}},
+                   {"pluginProps": {"MCPMustConfirm": "true"}},
+                   {"sharedProps": {"MCPMustConfirm": 1}},
+                   {"globalProps": {"com.example": {"MCPMustConfirm": True}}}):
+        owner = kwargs.pop("owner", None)
+        why = action_refusal(_dev(owner=owner, **kwargs))
+        assert why and "it is flagged in Indigo as needing confirmation" in why, kwargs
+        assert "allowPageLockButtons" in why
+    assert action_refusal(_dev(owner={"MCPMustConfirm": False})) is None
+    assert action_refusal(_dev(owner={"MCPMustConfirm": True}), allow_lock_buttons=True) is None
+
+
+def test_an_owner_props_read_failure_fails_closed():
+    class Broken(RelayDevice):
+        @property
+        def ownerProps(self):
+            raise RuntimeError("ownerProps exploded")
+
+        @ownerProps.setter
+        def ownerProps(self, _v):
+            pass
+    why = action_refusal(Broken(1))
+    assert why and "kind could not be read" in why and "RuntimeError" in why
+    assert action_refusal(Broken(1), allow_lock_buttons=True) == why
+
+
+def test_a_device_with_no_owner_props_at_all_fails_closed():
+    class Bare:
+        supportsOnState = True
+        subType = ""
+        deviceTypeId = "relay"
+    assert "kind could not be read" in action_refusal(Bare())
+
+
+def test_is_open_close_sub_type_alone_is_not_a_refusal():
+    # Blinds and shades share IsOpenCloseSubType, so it must not refuse on its own.
+    assert action_refusal(_dev(type_id="relay", owner={"IsOpenCloseSubType": True})) is None
+
+
+def test_device_type_id_is_not_read_at_all():
+    class NoTypeId:
+        supportsOnState = True
+        subType = ""
+        ownerProps = {}
+        id = 1
+
+        @property
+        def deviceTypeId(self):
+            raise _MustNotBeCalled("deviceTypeId was read")
+    assert action_refusal(NoTypeId()) is None
+
+
+@pytest.mark.parametrize("supports,subtype", [("yes", ""), (True, None), (True, 5)])
+def test_a_marker_of_the_wrong_type_fails_closed_even_with_the_preference_on(supports, subtype):
+    dev = _dev()
+    dev.supportsOnState, dev.subType = supports, subtype
+    for allow in (False, True):
+        assert "could not be determined" in action_refusal(dev, allow_lock_buttons=allow)
+
+
+def test_no_on_off_support_is_refused_even_with_the_preference_on():
+    assert "does not support on/off" in action_refusal(RelayDevice(1, supports=False), allow_lock_buttons=True)
+
+
+# -- A8: the refresh summary and its log line ---------------------------------------------------------
+
+
+def _old_page(ctx, name="kitchen", **over):
+    save(ctx, name=name, **over)
+    ctx.store._runtime_provider = lambda: NEW_RUNTIME
+
+
+def test_refresh_logs_exactly_one_info_line_when_something_was_refreshed(ctx):
+    _old_page(ctx, name="a")
+    save_log_count = len(ctx.log.lines)
+    ctx.store.refresh()
+    infos = [m for level, m in ctx.log.lines[save_log_count:] if level == "info"]
+    assert infos == ["Saved pages: 1 refreshed, 0 left unchanged (see warnings)"]
+
+
+def test_refresh_logs_nothing_when_there_are_no_lite_pages_or_all_are_current(ctx):
+    ctx.store.refresh()
+    ctx.folder.mkdir()
+    (ctx.folder / "majordomo.html").write_text("x")
+    ctx.store.refresh()
+    save(ctx)
+    before = len(ctx.log.lines)
+    ctx.store.refresh()
+    assert ctx.log.lines[before:] == []
+    assert not [m for level, m in ctx.log.lines if level == "warning"]
+
+
+def test_refresh_one_unreadable_or_unwritable_page_does_not_stop_the_others(ctx, monkeypatch):
+    for name in ("aaa", "bbb", "ccc", "ddd"):
+        save(ctx, name=name)
+    (ctx.folder / "lite-bbb.html").chmod(0)
+    real_write = PageStore._write_atomic
+
+    def selective(path, text):
+        if path.endswith("lite-ccc.html"):
+            raise OSError("disk full")
+        return real_write(path, text)
+    monkeypatch.setattr(PageStore, "_write_atomic", staticmethod(selective))
+    ctx.store._runtime_provider = lambda: NEW_RUNTIME
+    before = len(ctx.log.lines)
+    try:
+        summary = ctx.store.refresh()
+    finally:
+        (ctx.folder / "lite-bbb.html").chmod(0o644)
+    assert summary["refreshed"] == ["lite-aaa.html", "lite-ddd.html"]
+    assert summary["unreadable"] == ["lite-bbb.html"]
+    assert summary["failed"] == ["lite-ccc.html"]
+    assert NEW_RUNTIME not in (ctx.folder / "lite-ccc.html").read_text()
+    new = ctx.log.lines[before:]
+    assert ("info", "Saved pages: 2 refreshed, 2 left unchanged (see warnings)") in new
+    warnings = " ".join(m for level, m in new if level == "warning")
+    assert "lite-bbb.html" in warnings and "lite-ccc.html" in warnings and "disk full" in warnings
+
+
+def test_refresh_leaves_a_page_whose_css_no_longer_validates(ctx):
+    save(ctx, css=".a{color:red}")
+    path = ctx.folder / "lite-kitchen.html"
+    path.write_text(path.read_text().replace(".a{color:red}", ".a{background:url(https://evil.example/x)}"))
+    before = path.read_text()
+    ctx.store._runtime_provider = lambda: NEW_RUNTIME
+    summary = ctx.store.refresh()
+    assert summary["left_alone"] == ["lite-kitchen.html"] and summary["refreshed"] == []
+    assert path.read_text() == before
+    assert any(level == "warning" and "lite-kitchen.html" in m and "url(" in m for level, m in ctx.log.lines)
+
+
+def test_refresh_does_not_recheck_marks_or_locks(ctx):
+    save(ctx, html=_button(1))
+    ctx.indigo.devices[1] = RelayDevice(1, subtype="Lock")  # became a lock afterwards
+    ctx.store._runtime_provider = lambda: NEW_RUNTIME
+    assert ctx.store.refresh()["refreshed"] == ["lite-kitchen.html"]
+
+
+# -- B5: the real bundled runtime ----------------------------------------------------------------------
+
+
+def test_bundled_runtime_saves_and_hash_matches_file_bytes(ctx):
+    store = PageStore(indigo_module=ctx.indigo, history_db_provider=lambda: ctx.history, logger=ctx.log,
+                      plugin_folder=str(BUNDLE))
+    store.save(good())
+    file_bytes = (BUNDLE / "Contents" / "Server Plugin" / "ui" / "lite-pages.js").read_bytes()
+    raw = (ctx.folder / "lite-kitchen.html").read_bytes()
+    inlined = raw.split(b"<script>", 1)[1].rsplit(b"</script>", 1)[0]
+    assert inlined == file_bytes
+    digest = base64.b64encode(hashlib.sha256(file_bytes).digest()).decode()
+    assert f"script-src 'sha256-{digest}'".encode() in raw
+    assert store.get({"name": "kitchen"})["html"] == good()["html"]
+
+
+# -- B6: validator pins, from literal lists ---------------------------------------------------------------
+
+
+_CSS_DENY = [
+    ("url(", "background:url(x)"), ("@import", "@import 'x';"), ("@font-face", "@font-face{font-family:x}"),
+    ("@namespace", "@namespace x 'y';"), ("image-set(", "background:image-set(x)"),
+    ("image(", "background:image(x)"), ("cross-fade(", "background:cross-fade(x)"), ("src(", "background:src(x)"),
+    ("expression(", "width:expression(x)"), ("behavior:", "behavior:x"), ("-moz-binding", "-moz-binding:x"),
+    ("javascript:", "background:javascript:x"), ("backslash", "content:\\41"), ("<", "content:a<b"),
+    ("</style", "x</style>"),
+]
+
+
+@pytest.mark.parametrize("token,snippet", _CSS_DENY, ids=[d[0] for d in _CSS_DENY])
+def test_every_css_deny_token_is_refused_in_the_css_argument(ctx, token, snippet):
+    refused(ctx, "css:", css=f".a{{{snippet}}}")
+
+
+@pytest.mark.parametrize("token,snippet", _CSS_DENY, ids=[d[0] for d in _CSS_DENY])
+def test_every_css_deny_token_is_refused_in_a_style_attribute(ctx, token, snippet):
+    refused(ctx, "<div style>", html=f'<div style="{snippet}">x</div>')
+
+
+def test_vbscript_in_an_attribute_is_refused(ctx):
+    refused(ctx, "'vbscript:'", html='<div title="vbscript:x">x</div>')
+
+
+@pytest.mark.parametrize("href", ["/static/pages/a.html/../../v2/api/x", "#x<y", "/static/pages/a.html?x=//evil",
+                                  "/static/pages/a.html/", "/v2/api/x", "x/static/pages/a.html"])
+def test_href_must_match_as_a_whole_value(ctx, href):
+    refused(ctx, "href must be", html=f'<a href="{href}">x</a>')
+
+
+@pytest.mark.parametrize("tag", ["object", "embed", "noscript", "xmp", "plaintext", "noembed"])
+def test_dangerous_html_elements_stay_refused(ctx, tag):
+    refused(ctx, f"<{tag}>", html=f"<{tag}></{tag}>")
+
+
+@pytest.mark.parametrize("tag", ["image", "feImage", "foreignObject", "use", "animate", "set"])
+def test_dangerous_svg_elements_stay_refused(ctx, tag):
+    refused(ctx, f"<{tag.lower()}>", html=f"<svg><{tag}></{tag}></svg>")
+
+
+@pytest.mark.parametrize("attr", ["src", "srcdoc", "formaction", "ping", "action", "background", "xlink:href",
+                                  "xml:base"])
+def test_dangerous_attributes_stay_refused(ctx, attr):
+    refused(ctx, f"attribute '{attr}' is not allowed", html=f'<div {attr}="x">x</div>')
+
+
+# -- B12: tools/call from a page logs at debug ---------------------------------------------------------------
+
+
+def _handler_with_logger():
+    from unittest.mock import MagicMock
+    from mcp_handler import MCPHandler
+    logger = MagicMock()
+    handler = MCPHandler(logger=logger, server_name="t", server_version="0")
+    handler.register_tool(name="noop", description="d", input_schema={"type": "object"}, handler=lambda **_a: {})
+    return handler, logger
+
+
+def _call(handler, params):
+    import json
+    response = handler.handle_request(
+        http_method="POST", headers={"Content-Type": "application/json", "remote-addr": "1.2.3.4"},
+        body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}))
+    assert response["status"] == 200, response
+
+
+def test_a_tools_call_marked_as_from_a_page_logs_at_debug_not_info():
+    handler, logger = _handler_with_logger()
+    _call(handler, {"name": "noop", "arguments": {}, "_meta": {"lite-page": True}})
+    logger.debug.assert_any_call("MCP: tools/call | 1.2.3.4")
+    assert not [c for c in logger.info.call_args_list if "MCP: tools/call" in c.args[0]]
+
+
+def test_a_tools_call_without_the_marker_still_logs_at_info():
+    handler, logger = _handler_with_logger()
+    for params in ({"name": "noop", "arguments": {}},
+                   {"name": "noop", "arguments": {}, "_meta": {}},
+                   {"name": "noop", "arguments": {}, "_meta": {"lite-page": False}},
+                   {"name": "noop", "arguments": {}, "_meta": {"lite-page": "yes"}},
+                   {"name": "noop", "arguments": {}, "_meta": "lite-page"}):
+        logger.reset_mock()
+        _call(handler, params)
+        logger.info.assert_any_call("MCP: tools/call | 1.2.3.4")
+
+
+# =============================================================================
+# Surviving-mutation pins
+# =============================================================================
+
+
+@pytest.mark.parametrize("handler_attr", ["onerror", "onload", "onmouseover", "onfocus", "onpointerdown",
+                                          "onanimationend", "ontoggle", "ONCLICK", "onfoo"])
+def test_every_on_prefixed_attribute_is_refused_as_an_event_handler(ctx, handler_attr):
+    msg = refused(ctx, "event handler attributes are never allowed", html=f'<div {handler_attr}="x()">x</div>')
+    assert "is not allowed" not in msg.replace("event handler attributes are never allowed", "")
+
+
+def test_action_mark_on_a_non_button_is_refused_without_any_device_lookup(ctx):
+    class Forbidden:
+        def __getitem__(self, _key):
+            raise _MustNotBeCalled("device lookup for an action mark on a non-button")
+    ctx.indigo.devices = Forbidden()
+    refused(ctx, "only allowed on a <button>", html='<div data-indigo-action="on" data-device="1">x</div>')
+
+
+_ABOVE_MAX_ID = "4294967296"  # page_validator.MAX_ID is 2**32 - 1 = 4294967295
+
+
+@pytest.mark.parametrize("html,needle", [
+    (f'<span data-indigo-state="{_ABOVE_MAX_ID}:onOffState"></span>', "<device id>:<state key>"),
+    (f'<span data-indigo-variable="{_ABOVE_MAX_ID}"></span>', "must be a variable id"),
+    (f'<div data-indigo-chart data-device="{_ABOVE_MAX_ID}" data-columns="a"></div>', "data-device"),
+    (f'<button data-indigo-action="on" data-device="{_ABOVE_MAX_ID}">x</button>', "data-device"),
+], ids=["state", "variable", "chart-data-device", "action-data-device"])
+def test_an_id_above_the_maximum_is_refused_with_no_indigo_lookup(ctx, html, needle):
+    class Forbidden:
+        def __getitem__(self, _key):
+            raise _MustNotBeCalled("lookup for an out-of-range id")
+    ctx.indigo.devices = Forbidden()
+    ctx.indigo.variables = Forbidden()
+    refused(ctx, needle, html=html)
+
+
+def test_the_largest_valid_id_is_still_looked_up(ctx):
+    refused(ctx, "variable 4294967295 does not exist", html='<span data-indigo-variable="4294967295"></span>')
+
+
+@pytest.mark.parametrize("bad", ["a\nb", "a\tb", "a\x00b", "a\x7fb"], ids=["newline", "tab", "nul", "del"])
+def test_a_title_with_control_characters_is_refused_naming_the_field(ctx, bad):
+    msg = refused(ctx, "title must be at most 60 characters with no line breaks or control characters", title=bad)
+    assert "description" not in msg
+
+
+@pytest.mark.parametrize("bad", ["a\nb", "a\tb", "a\x00b", "a\x7fb"], ids=["newline", "tab", "nul", "del"])
+def test_a_description_with_control_characters_is_refused_naming_the_field(ctx, bad):
+    msg = refused(ctx, "description must be at most 200 characters with no line breaks or control characters",
+                  description=bad)
+    assert "title must" not in msg
+
+
+def test_refresh_names_a_non_utf8_lite_file_and_still_refreshes_the_pages_around_it(ctx):
+    save(ctx, name="aaa")
+    save(ctx, name="ccc")
+    bad = ctx.folder / "lite-bbb.html"
+    bad.write_bytes(b"\xff\xfe\x00 not utf-8")
+    ctx.store._runtime_provider = lambda: NEW_RUNTIME
+    summary = ctx.store.refresh()
+    assert summary["refreshed"] == ["lite-aaa.html", "lite-ccc.html"]
+    assert summary["unreadable"] == ["lite-bbb.html"]
+    assert bad.read_bytes() == b"\xff\xfe\x00 not utf-8"
+    assert any(level == "warning" and "lite-bbb.html" in m and "cannot be read" in m for level, m in ctx.log.lines)
+
+
+def test_refresh_leaves_a_page_shaped_like_ours_but_without_the_marker_unchanged(ctx):
+    save(ctx)
+    shaped = (ctx.folder / "lite-kitchen.html").read_text().replace(pages.MARKER + "\n", "")
+    assert pages.MARKER not in shaped and "<!--lite:body-->" in shaped and RUNTIME in shaped
+    hand = ctx.folder / "lite-hand.html"
+    hand.write_text(shaped)
+    ctx.store._runtime_provider = lambda: NEW_RUNTIME
+    summary = ctx.store.refresh()
+    assert hand.read_text() == shaped
+    assert "lite-hand.html" not in sum(summary.values(), [])
+    assert summary["refreshed"] == ["lite-kitchen.html"]
+
+
+def test_a_failed_delete_is_a_friendly_error_and_the_page_stays_listed(ctx, monkeypatch):
+    save(ctx)
+    real_remove = os.remove
+
+    def denied(path, *a, **k):
+        if str(path).endswith("lite-kitchen.html"):
+            raise PermissionError("denied")
+        return real_remove(path, *a, **k)
+    monkeypatch.setattr(os, "remove", denied)
+    with pytest.raises(ValueError) as exc:
+        ctx.store.delete({"name": "kitchen"})
+    assert not isinstance(exc.value, OSError)
+    assert "could not be deleted" in str(exc.value) and "denied" in str(exc.value)
+    assert [p["name"] for p in ctx.store.list({})["pages"]] == ["kitchen"]

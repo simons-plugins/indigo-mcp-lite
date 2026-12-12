@@ -71,7 +71,8 @@ off-by-default setting. B is rejected because it fixes the styling.
   item named. Every element must be closed, comments are refused, and a
   link may point only at another page in the pages folder or a
   `#fragment`. Device ids and logged columns named in marks are checked to
-  exist. A size cap applies.
+  exist. Size caps apply, and a page may hold at most 24 charts, 300
+  live values and 60 buttons.
 * **Marks** (first version, deliberately small):
   * `data-indigo-state="<device id>:<state>"`: the element's text is the
     live value.
@@ -87,7 +88,10 @@ off-by-default setting. B is rejected because it fixes the styling.
   `textContent`, never as markup. Live state and commands use Indigo's
   own HTTP API; history uses lite's existing `/mcp` endpoint
   (`query_sql_logger` with `columns`). It shows a failed read as a
-  failure, not as a blank or a stale value.
+  failure, not as a blank or a stale value; a device Indigo reports as
+  unreachable or disabled counts as a failure. Identical chart queries
+  on a page share one request, at most three run at once, and the
+  runtime marks its history calls so lite logs them at debug level.
 
 ### Accepted losses
 
@@ -97,11 +101,27 @@ off-by-default setting. B is rejected because it fixes the styling.
 * Chart appearance is limited to what the runtime exposes.
 * A button on a saved page acts through Indigo's HTTP API like any other
   Indigo web page, without the built-in MCP's confirmation step. The
-  first version therefore offers on, off and toggle only. A mark that
-  targets a lock or a garage or door controller is refused unless the
-  "Allow lock buttons on pages" plugin preference is on (off by default,
-  read on every save; issue #93). A device whose kind cannot be read is
-  refused whatever the preference says.
+  first version therefore offers on, off and toggle only. A button is
+  refused unless the "Allow lock buttons on pages" plugin preference is
+  on (off by default, read on every save; issue #93) when its device is
+  marked as a lock (`IsLockSubType`, or a Lock, Door Controller or
+  Garage Controller subtype) or carries Indigo's `MCPMustConfirm` flag.
+  A device whose markers cannot be read is refused whatever the
+  preference says.
+* The check uses Indigo's own markers only. Lite does not guess from
+  names: a lock that a plugin does not mark as one, or a plain relay
+  wired to a door strike, gets a button. The same devices are already
+  controllable from dom.io with the same access.
+* The check runs when a page is saved. Turning the preference off later
+  does not remove buttons from pages already saved; the preference's
+  help text says so.
+* Page CSS can restyle or cover what the runtime shows, so a page can
+  present a fixed label over a live value. A page could as easily
+  contain fixed text. The failure bar is the exception: it is drawn in a
+  closed shadow root that page CSS cannot hide.
+* Indigo sends no header that stops another site framing a page, and a
+  meta-tag policy cannot. The runtime therefore disables every button
+  when the page is shown inside a frame.
 
 ### Consequences
 

@@ -25,6 +25,8 @@ import html
 import logging
 import os
 import re
+import stat
+import tempfile
 
 from page_validator import (DEFAULT_ICON, check_css_argument, check_fragment, check_meta,
                             check_name)
@@ -132,48 +134,96 @@ def _id_state_hint(states):
     return ", ".join(keys[:12]) + (" ..." if len(keys) > 12 else "")
 
 
-def _kind_tokens(text):
-    """Lower-case word tokens of 'GarageController' / 'zw_lock-type'."""
-    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text or "")
-    return set(re.findall(r"[a-z0-9]+", spaced.lower()))
-
-
 _LOCK_PREF_HINT = (" unless you allow it with the 'Allow lock buttons on pages' plugin preference "
                    "(allowPageLockButtons)")
+
+# Indigo's own subType display strings (scripting/guides/python-packages.md:
+# "Lock", "Siren", "Garage Controller"; plugins/alexa/operations.md: "Door
+# Controller", "Garage Controller"). Whole values only, never substrings: a
+# "Padlock Sensor" is not a lock. Nothing is guessed from device names.
+_LOCK_SUBTYPE = "lock"
+_DOOR_SUBTYPES = frozenset({"door controller", "garage controller"})
+
+_FALSE_TEXT = frozenset({"", "false", "0", "no", "off", "none"})
+
+
+def _is_set(value):
+    """Whether a property counts as set; anything not clearly false counts."""
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSE_TEXT
+    try:
+        return len(value) > 0
+    except TypeError:
+        return True
+
+
+def _property_spaces(dev, owner):
+    """Every place a device property can live: ownerProps, the plugin's own
+    props, the shared ones, and each plugin's entry in globalProps. Same
+    approach as the Majordomo plugin's device policy: the safe mistake is to
+    find a flag twice."""
+    spaces = [owner]
+    for attr in ("pluginProps", "sharedProps"):
+        space = getattr(dev, attr, None)
+        if space is not None:
+            spaces.append(space)
+    glob = getattr(dev, "globalProps", None)
+    if glob is not None:
+        for key in glob:
+            inner = glob[key]
+            if hasattr(inner, "get"):
+                spaces.append(inner)
+    return spaces
 
 
 def action_refusal(dev, allow_lock_buttons=False):
     """Why a button may not act on ``dev``, or None when it may.
 
-    ``allow_lock_buttons`` (the allowPageLockButtons preference) lifts only
-    the lock / garage / door-controller refusals; an unreadable kind and a
-    device without on/off are refused whatever it says.
+    Detection uses Indigo's own markers ONLY, never a guess from a device
+    name, type id or class name. ``allow_lock_buttons`` (the
+    allowPageLockButtons preference) lifts the three marker refusals; a
+    device without on/off support, and one whose markers cannot be read, are
+    refused whatever it says (fail closed).
 
-    Fails closed: if the kind cannot be read, the answer is a refusal.
-    Detection follows /indigo:dev, canonical ``plugin-dev/reference/xml/devices.md``
-    ("Device Subtypes": relay subtypes include Lock, DoorController and
-    GarageController) and ``scripting/guides/python-packages.md`` ("With Your
-    Own Devices": ``dev.subType`` is a display string such as "Lock" or
-    "Garage Controller", and ``type(dev).__name__`` is the device class). On/off
-    capability is ``dev.supportsOnState`` (``scripting/reference/devices/capabilities.md``).
+    Sources, all from /indigo:dev canonical docs:
+    - ``ownerProps["IsLockSubType"]``: ``scripting/reference/devices/capabilities.md``
+      and ``base-class.md``. The Majordomo plugin's ``device_policy.py``
+      reads it the same way.
+    - ``subType`` equal to "Lock", "Door Controller" or "Garage Controller":
+      ``scripting/guides/python-packages.md`` and ``plugins/alexa/operations.md``
+      (and ``plugin-dev/reference/xml/devices.md``, "Device Subtypes").
+    - ``MCPMustConfirm``: the per-device flag Indigo 2026.1's built-in MCP
+      uses for its confirmation gate (``api/mcp.md``, "A device control is
+      gated when ..."), read from every property space.
+    - ``IsOpenCloseSubType`` is deliberately NOT a refusal on its own: blinds
+      and shades share it.
+    - On/off capability is ``dev.supportsOnState`` (``capabilities.md``).
     """
     try:
         supports = dev.supportsOnState
         subtype = dev.subType
-        class_name = type(dev).__name__
-        type_id = getattr(dev, "deviceTypeId", "") or ""
+        owner = dev.ownerProps
+        is_lock_prop = _is_set(owner.get("IsLockSubType"))
+        must_confirm = any(_is_set(space.get("MCPMustConfirm")) for space in _property_spaces(dev, owner))
     except Exception as exc:  # pylint: disable=broad-except
         return f"its kind could not be read ({type(exc).__name__}); buttons are refused when that is unknown"
     if not isinstance(supports, bool) or not isinstance(subtype, str):
         return "its kind could not be determined; buttons are refused when that is unknown"
-    squashed = re.sub(r"[^a-z]", "", subtype.lower())
-    tokens = _kind_tokens(class_name) | _kind_tokens(type_id if isinstance(type_id, str) else "")
-    if "lock" in squashed or "lock" in tokens or "deadbolt" in tokens:
-        if not allow_lock_buttons:
+    if not allow_lock_buttons:
+        kind = subtype.strip().casefold()
+        if is_lock_prop or kind == _LOCK_SUBTYPE:
             return f"it is a lock; saved pages may not switch locks{_LOCK_PREF_HINT}"
-    elif "garage" in squashed or "doorcontroller" in squashed or "garage" in tokens or "opener" in tokens:
-        if not allow_lock_buttons:
+        if kind in _DOOR_SUBTYPES:
             return f"it is a garage or door controller; saved pages may not operate those{_LOCK_PREF_HINT}"
+        if must_confirm:
+            return ("it is flagged in Indigo as needing confirmation (MCPMustConfirm); saved pages may not "
+                    f"operate it{_LOCK_PREF_HINT}")
     if not supports:
         return "it does not support on/off"
     return None
@@ -245,10 +295,9 @@ class PageStore:
         document = build_document(
             title=title, description=description or "", icon=icon or DEFAULT_ICON,
             css=css or "", fragment=fragment, runtime=runtime)
-        folder = self.pages_dir()
+        folder = self._folder_for_write()
         path = os.path.join(folder, f"lite-{name}.html")
         existed = self._require_ours_or_absent(path, name)
-        os.makedirs(folder, exist_ok=True)
         self._write_atomic(path, document)
         self._log.info(f"saved page {name!r} at {self._address(name)}" + (" (replaced)" if existed else ""))
         return {"name": name, "address": self._address(name), "replaced_existing": existed,
@@ -273,12 +322,18 @@ class PageStore:
 
     @staticmethod
     def _write_atomic(path, text):
-        temp = path + ".tmp"
+        """Unique temp file in the same folder (mkstemp: O_EXCL, never follows a
+        symlink), fsync, then ``os.replace``; the temp file is removed on any
+        exception."""
+        fd, temp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".lite-", suffix=".tmp")
         try:
-            with open(temp, "w", encoding="utf-8", newline="") as handle:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
                 handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temp, 0o644)
             os.replace(temp, path)
-        except OSError:
+        except BaseException:
             try:
                 os.remove(temp)
             except OSError:
@@ -308,6 +363,7 @@ class PageStore:
     def _check_marks(self, marks, allow_lock_buttons=False):
         problems = []
         devices = {}
+        reported = set()
         columns_cache = {}
         history_state = {}
 
@@ -321,11 +377,15 @@ class PageStore:
 
         def describe(dev_id):
             dev, fault = device(dev_id)
+            if ("device", dev_id) in reported:
+                return dev
             if fault:
+                reported.add(("device", dev_id))
                 problems.append(f"could not check device {dev_id}: the lookup itself failed ({fault}). This is a "
                                 "server problem, not a mistake in your page; try again later")
                 return None
             if dev is None:
+                reported.add(("device", dev_id))
                 problems.append(f"device {dev_id} does not exist")
             return dev
 
@@ -333,6 +393,9 @@ class PageStore:
             kind = mark["kind"]
             if kind == "variable":
                 var_id = mark["variable"]
+                if ("variable", var_id) in reported:
+                    continue
+                reported.add(("variable", var_id))
                 try:
                     if self._lookup("variables", var_id) is None:
                         problems.append(f"variable {var_id} does not exist")
@@ -365,8 +428,19 @@ class PageStore:
     def _check_chart(self, mark, columns_cache, history_state):
         dev_id = mark["device"]
         if "db" not in history_state:
-            history_state["db"] = self._history()
+            try:
+                history_state["db"] = self._history()
+            except Exception as exc:  # pylint: disable=broad-except
+                history_state["db"] = None
+                history_state["fault"] = f"{type(exc).__name__}: {exc}"
         history_db = history_state["db"]
+        if history_state.get("fault"):
+            if not history_state.get("said"):
+                history_state["said"] = True
+                return [f"SQL Logger history could not be opened ({history_state['fault']}), so chart columns "
+                        "could not be checked. This is a server problem, not a mistake in your page; try "
+                        "again later"]
+            return []
         if history_db is None:
             if not history_state.get("said"):
                 history_state["said"] = True
@@ -393,23 +467,56 @@ class PageStore:
         return []
 
     # -- list / get / delete --
+    @staticmethod
+    def _dir_exists(path, what):
+        """True / False for a folder that exists / is absent. Anything else
+        (not a folder, or a stat that fails for another reason) is a failed
+        call, never "absent"."""
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise ValueError(f"the {what} ({path}) cannot be checked ({exc})") from exc
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"the {what} ({path}) exists but is not a folder")
+        return True
+
+    def _static_or_raise(self, folder):
+        static = os.path.dirname(folder)
+        if not self._dir_exists(static, "Indigo web folder"):
+            raise ValueError(f"the Indigo web folder cannot be found ({static}); is this the right Indigo "
+                             "install, and is the folder readable?")
+
+    def _folder_for_write(self):
+        """The pages folder, creating ONLY that final folder. A missing
+        ``Web Assets/static`` is refused, not created."""
+        folder = self.pages_dir()
+        self._static_or_raise(folder)
+        if not self._dir_exists(folder, "saved-pages folder"):
+            try:
+                os.mkdir(folder)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise ValueError(f"the saved-pages folder cannot be created ({exc})") from exc
+        return folder
+
     def _folder_for_read(self):
         """The pages folder, or None when it is missing but its parent
         ``Web Assets/static`` exists (nothing saved yet). A missing or
-        unreadable ``static`` is a failed call."""
+        unreadable ``static``, or a ``pages`` that is not a folder, is a
+        failed call."""
         folder = self.pages_dir()
-        if os.path.isdir(folder):
+        if self._dir_exists(folder, "saved-pages folder"):
             return folder
-        static = os.path.dirname(folder)
-        if not os.path.isdir(static):
-            raise ValueError(f"the Indigo web folder cannot be found ({static}); is this the right Indigo "
-                             "install, and is the folder readable?")
+        self._static_or_raise(folder)
         return None
 
     def list(self, _args):
         folder = self._folder_for_read()
         if folder is None:
-            return {"pages": [], "total_count": 0, "unreadable": []}
+            return {"pages": [], "total_count": 0, "unreadable": [], "note": "no page has been saved yet"}
         try:
             entries = sorted(os.listdir(folder))
         except OSError as exc:
@@ -440,6 +547,8 @@ class PageStore:
                 .strftime("%Y-%m-%dT%H:%M:%SZ"),
             })
         result = {"pages": pages, "total_count": len(pages), "unreadable": unreadable}
+        if not pages and not unreadable and not not_ours:
+            result["note"] = "no page has been saved yet"
         if not_ours:
             result["not_saved_by_this_plugin"] = not_ours
         return result
@@ -492,7 +601,7 @@ class PageStore:
         no longer passes the structural validator, is left untouched and logged
         by name. Returns a summary dict."""
         folder = self.pages_dir()
-        summary = {"refreshed": [], "current": [], "left_alone": [], "unreadable": []}
+        summary = {"refreshed": [], "current": [], "left_alone": [], "unreadable": [], "failed": []}
         if not os.path.isdir(folder):
             return summary
         try:
@@ -534,11 +643,14 @@ class PageStore:
             try:
                 self._write_atomic(path, document)
             except OSError as exc:
-                summary["unreadable"].append(entry)
+                summary["failed"].append(entry)
                 self._log.warning(f"saved page {entry}: could not be rewritten ({exc})")
                 continue
             summary["refreshed"].append(entry)
-            self._log.info(f"saved page {entry}: runtime updated")
+        unchanged = len(summary["left_alone"]) + len(summary["unreadable"]) + len(summary["failed"])
+        if summary["refreshed"] or unchanged:
+            self._log.info(f"Saved pages: {len(summary['refreshed'])} refreshed, {unchanged} left unchanged "
+                           "(see warnings)")
         return summary
 
 
@@ -567,8 +679,11 @@ _SAVE_DESCRIPTION = (
     "(1h|6h|24h|7d|30d, default 24h) draws a history chart, e.g. <div data-indigo-chart data-device=\"1234\" "
     "data-columns=\"sensorValue\" data-range=\"7d\"></div>; (4) data-indigo-action=\"on|off|toggle\" with "
     "data-device on a <button> switches a device, e.g. <button data-indigo-action=\"toggle\" "
-    "data-device=\"1234\">Lamp</button> (locks and garage/door controllers are refused unless the 'Allow lock buttons on pages' plugin preference is on). Chart colours and "
-    "sizes come from CSS. `name` is lowercase letters, digits and dashes (max 40). Saving an existing name "
+    "data-device=\"1234\">Lamp</button> (locks and garage/door controllers are refused unless the 'Allow lock buttons on pages' plugin preference is on). Style charts with CSS custom "
+    "properties set on the chart element (--chart-color-1 to --chart-color-8, --chart-text, --chart-grid, "
+    "--chart-font-size, --chart-line-width) and the classes lite-legend, lite-legend-item and lite-stale; the "
+    "runtime sets data-indigo-value (the raw value) on state/variable elements for CSS selectors. Limits per "
+    "page: 24 charts, 300 state+variable marks, 60 buttons. `name` is lowercase letters, digits and dashes (max 40). Saving an existing name "
     "replaces that page; use get_page first to edit one. Returns the address."
 )
 
@@ -607,8 +722,9 @@ def register(handler, *, indigo_module, history_db_provider=None, plugin_folder=
         name="list_pages",
         description=("List the pages saved by save_page on this Indigo server: name, title, description, "
                      "address and modified time. Pages not saved by this plugin are not listed (named "
-                     "separately); files that cannot be read are named in `unreadable`. Fails if the "
-                     "saved-pages folder does not exist yet."),
+                     "separately); files that cannot be read are named in `unreadable`. Returns an empty "
+                     "list when nothing has been saved. Fails if the Indigo web folder (Web Assets/static) "
+                     "cannot be found."),
         input_schema={"type": "object", "properties": {}, "additionalProperties": False},
         handler=lambda **args: store.list(args),
     )
