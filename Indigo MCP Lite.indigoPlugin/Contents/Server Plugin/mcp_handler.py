@@ -83,6 +83,8 @@ class MCPHandler:
         description: str,
         input_schema: Dict[str, Any],
         handler: Callable[..., Any],
+        meta: Optional[Dict[str, Any]] = None,  # Lite-only addition
+        ui_description: Optional[str] = None,  # Lite-only addition
     ) -> None:
         """Register a tool callable. ``handler(**arguments) -> Any``;
         the return value is JSON-serialised and wrapped in the
@@ -95,6 +97,13 @@ class MCPHandler:
             "inputSchema": input_schema,
             "handler": handler,
         }
+        # Lite-only addition: optional MCP Apps ``_meta`` for tools/list.
+        if meta:
+            self._tools[name]["meta"] = meta
+        # Lite-only addition: extra description text appended in
+        # tools/list only for sessions whose client advertised MCP Apps.
+        if ui_description:
+            self._tools[name]["ui_description"] = ui_description
 
     def register_resource(
         self,
@@ -103,6 +112,7 @@ class MCPHandler:
         description: str,
         handler: Callable[[], Any],
         mime_type: str = "text/plain",
+        meta: Optional[Dict[str, Any]] = None,  # Lite-only addition
     ) -> None:
         """Register a resource callable. ``handler() -> str``; the
         returned string becomes the resource body verbatim."""
@@ -112,6 +122,9 @@ class MCPHandler:
             "mimeType": mime_type,
             "handler": handler,
         }
+        # Lite-only addition: optional ``_meta`` for resources/read.
+        if meta:
+            self._resources[uri]["meta"] = meta
 
     # ------------------------------------------------------------------
     # Request entry point
@@ -239,7 +252,7 @@ class MCPHandler:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
         if method == "tools/list":
-            return self._handle_tools_list(msg_id)
+            return self._handle_tools_list(msg_id, headers.get("mcp-session-id"))
         if method == "tools/call":
             return self._handle_tools_call(msg_id, params)
         if method == "resources/list":
@@ -289,12 +302,15 @@ class MCPHandler:
             "client_info": client_info,
             "client_ip": client_ip,
             "protocol_version": requested_version,
+            # Lite-only addition: did the client advertise MCP Apps?
+            "ui": _client_supports_ui(params),
         }
 
         client_name = client_info.get("name", "unknown-client")
         self.logger.info(
             f"MCP: initialized client={client_name} ip={client_ip} "
-            f"protocol={requested_version} session={session_id[:8]}"
+            f"protocol={requested_version} session={session_id[:8]} "
+            f"ui={'yes' if self._sessions[session_id]['ui'] else 'no'}"
         )
 
         result = {
@@ -326,12 +342,24 @@ class MCPHandler:
     # tools/*
     # ------------------------------------------------------------------
 
-    def _handle_tools_list(self, msg_id: Any) -> Dict[str, Any]:
+    def _handle_tools_list(
+        self, msg_id: Any, session_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        # Lite-only addition: UI-only description text needs a known
+        # session that advertised MCP Apps; anything else gets plain.
+        session = self._sessions.get(session_id) if session_id else None
+        ui = bool(session and session.get("ui"))
         tools: List[Dict[str, Any]] = [
             {
                 "name": name,
-                "description": info["description"],
+                "description": (
+                    f"{info['description']} {info['ui_description']}"
+                    if ui and "ui_description" in info
+                    else info["description"]
+                ),
                 "inputSchema": info["inputSchema"],
+                # Lite-only addition: _meta only when registered with meta.
+                **({"_meta": info["meta"]} if "meta" in info else {}),
             }
             for name, info in self._tools.items()
         ]
@@ -437,24 +465,34 @@ class MCPHandler:
             self.logger.exception(f"MCP resource {uri} error: {exc}")
             return _json_rpc_error(msg_id, -32603, f"Resource read failed: {exc}")
 
+        item = {
+            "uri": uri,
+            "mimeType": info["mimeType"],
+            "text": body,
+        }
+        # Lite-only addition: _meta only when registered with meta.
+        if "meta" in info:
+            item["_meta"] = info["meta"]
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
-            "result": {
-                "contents": [
-                    {
-                        "uri": uri,
-                        "mimeType": info["mimeType"],
-                        "text": body,
-                    }
-                ]
-            },
+            "result": {"contents": [item]},
         }
 
 
 # ---------------------------------------------------------------------
 # Module-level helpers (pure, no dependencies on MCPHandler state)
 # ---------------------------------------------------------------------
+
+
+def _client_supports_ui(params: Dict[str, Any]) -> bool:
+    """Lite-only addition: True when initialize params advertise the MCP
+    Apps extension with the ``text/html;profile=mcp-app`` mime type."""
+    caps = params.get("capabilities")
+    ext = caps.get("extensions") if isinstance(caps, dict) else None
+    ui = ext.get("io.modelcontextprotocol/ui") if isinstance(ext, dict) else None
+    mimes = ui.get("mimeTypes") if isinstance(ui, dict) else None
+    return isinstance(mimes, list) and "text/html;profile=mcp-app" in mimes
 
 
 def _http_response(
