@@ -92,6 +92,7 @@ def test_plugin_ships_instructions_naming_every_tool_family():
     # Tag writes exist only here (the built-in server reads tags).
     assert "manage_tags" in text
     assert "tag_objects" in text
+    assert "save_page" in text
 
 
 def test_slim_instructions_route_to_builtin_and_keep_the_warnings():
@@ -113,7 +114,8 @@ def test_slim_instructions_route_to_builtin_and_keep_the_warnings():
                         "auto_lights_", "list_zwave_devices", "trigger_enable",
                         "variable_move_to_folder", "device_ping",
                         "get_device_group", "list_uncataloged_devices",
-                        "manage_tags", "tag_objects", "list_tagged"):
+                        "manage_tags", "tag_objects", "list_tagged",
+                        "save_page", "list_pages", "get_page", "delete_page"):
         assert family_tool in text, family_tool
 
 

@@ -31,6 +31,15 @@
         <Label>Deleting a tag strips it from every object carrying it and cannot be undone. Each delete also needs confirm=true.</Label>
     </Field>
 
+    <Field id="allowPageLockButtons" type="checkbox" defaultValue="false">
+        <Label>Allow lock buttons on pages:</Label>
+        <Description>Let saved pages carry on/off buttons for locks and door controllers</Description>
+    </Field>
+    <Field id="allowPageLockButtonsHelp" type="label" fontSize="small" fontColor="darkgray"
+           alignWithControl="true">
+        <Label>A page button acts at once, with no confirmation step. Applies when a page is saved; pages already saved keep their buttons.</Label>
+    </Field>
+
     <Field id="separator1" type="separator" />
 
     <Field id="historyLabel" type="label">

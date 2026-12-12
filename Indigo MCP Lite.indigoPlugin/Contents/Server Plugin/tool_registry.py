@@ -25,8 +25,8 @@ import re
 
 from tools import (auto_lights, automation_contents, automations, control,
                    find_devices, history, introspection, irrigation_speed,
-                   lamplighter, lookup, plugin_actions, system, tags,
-                   zwave)
+                   lamplighter, lookup, pages, plugin_actions, system,
+                   tags, zwave)
 
 
 # Tools that Indigo 2026.1's built-in MCP server (/v3/api/mcp) already
@@ -155,7 +155,7 @@ class _GatedRegistrar:
 def register_all(handler, *, indigo_module, indexer=None,
                  history_db_provider=None, logger=None,
                  legacy_tools=False, slim=None, allow_tag_delete=None,
-                 plugin_folder=None, **_):
+                 allow_lock_buttons=None, plugin_folder=None, **_):
     """Register every tool onto ``handler``.
 
     ``indexer`` is required for ``find_devices``; if it isn't
@@ -180,6 +180,10 @@ def register_all(handler, *, indigo_module, indexer=None,
     ``allow_tag_delete`` is a zero-argument callable returning the
     ``allowTagDelete`` preference, read on every ``manage_tags`` delete;
     absent, tag deletes are refused.
+
+    ``allow_lock_buttons`` is a zero-argument callable returning the
+    ``allowPageLockButtons`` preference, read on every ``save_page``;
+    absent, page buttons on locks and garage/door controllers are refused.
 
     Returns ``{"slim": bool, "registered": int, "skipped": int}`` so
     the caller can log what this server ended up exposing.
@@ -224,6 +228,12 @@ def register_all(handler, *, indigo_module, indexer=None,
     # reads tags, so these are extension tools on every server.
     tags.register(handler, indigo_module=indigo_module,
                   allow_tag_delete=allow_tag_delete)
+    # Saved pages (lite ADR-0005): extension tools on every server. Nothing
+    # touches the disk until a tool is called.
+    pages.register(handler, indigo_module=indigo_module,
+                   history_db_provider=history_db_provider or (lambda: None),
+                   plugin_folder=plugin_folder, logger=logger,
+                   allow_lock_buttons=allow_lock_buttons)
     if indexer is not None and not slim:
         find_devices.register(handler, indexer=indexer)
     elif slim:

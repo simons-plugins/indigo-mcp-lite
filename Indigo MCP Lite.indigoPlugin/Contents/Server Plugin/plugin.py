@@ -36,6 +36,9 @@ Indigo home automation (indigodomo.com). Tools fall into four groups:
   own MCP at /v3/api/mcp reads tags and filters its list_* tools by
   them, but sees only objects with Remote Display on. Tag names are
   lowercase letters separated by single dashes.
+- PAGES — save_page / list_pages / get_page / delete_page store a
+  dashboard page on the Indigo server (listed in dom.io, works without
+  Claude): you write the body HTML and CSS, lite supplies the only script.
 
 Three answers that look complete but are not:
 
@@ -107,6 +110,9 @@ only what the built-in server does not do:
   (and filters its list_* tools by them), and its tag filter sees only
   objects with Remote Display on; list_tagged sees all of them. Tag
   names are lowercase letters separated by single dashes.
+- PAGES: save_page / list_pages / get_page / delete_page store a
+  dashboard page on the Indigo server (listed in dom.io, works without
+  Claude): you write the body HTML and CSS, lite supplies the only script.
 - DIAGNOSTICS: device_ping, device_beep, device_status_request,
   device_reset_energy_accum, get_dependencies, get_device_group,
   list_uncataloged_devices.
@@ -246,12 +252,21 @@ class Plugin(indigo.PluginBase):
                                   # Read per call, so the pref applies
                                   # without a restart.
                                   allow_tag_delete=lambda: _pref_bool(
-                                      self.pluginPrefs.get("allowTagDelete", False), self.logger))
+                                      self.pluginPrefs.get("allowTagDelete", False), self.logger),
+                                  allow_lock_buttons=lambda: _pref_bool(
+                                      self.pluginPrefs.get("allowPageLockButtons", False), self.logger))
         except Exception:
             self.logger.exception(
                 "Tool registration failed part-way; the server may be serving a partial tool set"
             )
             raise
+        # Bring saved pages' inlined runtime up to date. Never stops startup.
+        try:
+            from tools.pages import refresh_pages  # pylint: disable=import-outside-toplevel
+
+            refresh_pages(indigo, getattr(self, "pluginFolderPath", None), self.logger)
+        except Exception:  # pylint: disable=broad-except
+            self.logger.exception("Saved-page refresh failed; existing pages are unchanged")
         # One line on every startup stating which surface this is.
         if result["slim"]:
             self.logger.info(
