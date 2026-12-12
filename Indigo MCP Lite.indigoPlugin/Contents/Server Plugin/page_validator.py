@@ -83,6 +83,10 @@ ELEMENT_ATTRS = {
 
 KNOWN_MARKS = ("data-indigo-state", "data-indigo-variable", "data-indigo-chart", "data-indigo-action")
 SUPPORT_ATTRS = ("data-device", "data-columns", "data-range")
+# Optional modifier of a state/variable mark: "number" shows just the number,
+# without Indigo's unit text. Not a mark itself, so not in KNOWN_MARKS.
+FORMAT_ATTR = "data-indigo-format"
+FORMATS = ("number",)
 RANGES = ("1h", "6h", "24h", "7d", "30d")
 ACTIONS = ("on", "off", "toggle")
 MAX_COLUMNS = 8
@@ -323,7 +327,7 @@ class _Checker(HTMLParser):
         elif name.startswith("aria-"):
             pass
         elif name.startswith("data-indigo-"):
-            if name not in KNOWN_MARKS:
+            if name not in KNOWN_MARKS and name != FORMAT_ATTR:
                 self._problem(f"{where}: unknown mark; the marks are {', '.join(KNOWN_MARKS)}")
         elif name.startswith("data-"):
             if name in SUPPORT_ATTRS:
@@ -337,6 +341,14 @@ class _Checker(HTMLParser):
     # -- marks --
     def _collect_mark(self, tag, values):
         present = [m for m in KNOWN_MARKS if m in values]
+        fmt = values.get(FORMAT_ATTR)
+        if fmt is not None:
+            if fmt not in FORMATS:
+                self._problem(f"<{tag} {FORMAT_ATTR}>: the only value is \"number\"; got {fmt[:20]!r}")
+            if not any(m in present for m in ("data-indigo-state", "data-indigo-variable")):
+                self._problem(f"<{tag} {FORMAT_ATTR}>: only works on an element that also has "
+                              "data-indigo-state or data-indigo-variable")
+        fmt = "number" if fmt == "number" else None
         support = [a for a in SUPPORT_ATTRS if a in values]
         if not present:
             if support:
@@ -357,12 +369,12 @@ class _Checker(HTMLParser):
                 self._problem(f"{where}: value must be '<device id>:<state key>' like '1234:onOffState'; "
                               f"got {values[mark][:60]!r}")
                 return
-            self.marks.append({"kind": "state", "tag": tag, "device": int(device_id), "state": state})
+            self.marks.append({"kind": "state", "tag": tag, "device": int(device_id), "state": state, "format": fmt})
         elif mark == "data-indigo-variable":
             if not _valid_id(values[mark]):
                 self._problem(f"{where}: value must be a variable id (an integer); got {values[mark][:60]!r}")
                 return
-            self.marks.append({"kind": "variable", "tag": tag, "variable": int(values[mark])})
+            self.marks.append({"kind": "variable", "tag": tag, "variable": int(values[mark]), "format": fmt})
         elif mark == "data-indigo-chart":
             self._collect_chart(tag, values, where)
         else:

@@ -81,7 +81,8 @@ def test_commands_keys_match_the_validator_actions(js):
 def test_data_indigo_names_are_the_known_marks_plus_the_runtime_outputs(js):
     names = set(re.findall(r"data-indigo-[a-z]+", js))
     expected = {"data-indigo-state", "data-indigo-variable", "data-indigo-chart", "data-indigo-action",
-                "data-indigo-value", "data-indigo-error", "data-indigo-warning", "data-indigo-sent"}
+                "data-indigo-value", "data-indigo-error", "data-indigo-warning", "data-indigo-sent",
+                "data-indigo-format"}
     assert set(page_validator.KNOWN_MARKS) == {"data-indigo-state", "data-indigo-variable",
                                                "data-indigo-chart", "data-indigo-action"}
     assert names == expected

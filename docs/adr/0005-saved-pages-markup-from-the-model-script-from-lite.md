@@ -76,7 +76,10 @@ off-by-default setting. B is rejected because it fixes the styling.
 * **Marks** (first version, deliberately small):
   * `data-indigo-state="<device id>:<state>"`: the element's text is the
     live value.
-  * `data-indigo-variable="<variable id>"`: likewise.
+  * `data-indigo-variable="<variable id>"`: likewise. Either may add
+    `data-indigo-format="number"` to show the bare number without
+    Indigo's unit text. `save_page` returns what each value shows now,
+    so the model can see where a unit is already included.
   * `data-indigo-chart` with `data-device`, `data-columns`, `data-range`:
     a history chart drawn by the runtime; colours and sizes come from CSS
     custom properties the page may set.
@@ -94,6 +97,10 @@ off-by-default setting. B is rejected because it fixes the styling.
   runtime marks its history calls so lite logs them at debug level.
 
 ### Accepted losses
+
+* Only marked elements are live. Totals, counts and "which devices are
+  low" lists that the model writes are fixed at save time and go stale.
+  The tool description says so. A live aggregate would be a new mark.
 
 * No custom behaviour: nothing data-driven beyond what a mark offers
   (no conditional styling, no bespoke chart types) until the runtime
@@ -147,6 +154,10 @@ To be shown before this is Accepted:
   `<meta http-equiv>`, `<base>`, SVG script, and a name containing `/`
   or `..`.
 * A page saved from the Claude iOS app appears in dom.io and updates.
+  *Shown 2026-12-12 on a live server: two pages saved from the Claude
+  app (88 live values on one; 18 values, a chart and four buttons on the
+  other) were listed in dom.io, filled in, drew the chart, toggled a
+  light, and reported an unreachable device in the failure bar.*
 
 ## More Information
 

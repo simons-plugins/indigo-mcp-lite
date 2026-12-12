@@ -216,6 +216,23 @@
     if (v === null || v === undefined) return "—";
     return typeof v === "object" ? JSON.stringify(v) : String(v);
   }
+  // Display text for a state or variable. Rules: ui text wins; a JSON boolean
+  // shows on/off; data-indigo-format="number" shows just the number.
+  function plainText(raw, ui) {
+    if (typeof ui === "string" && ui !== "") return ui;
+    if (typeof raw === "boolean") return raw ? "on" : "off";
+    return show(raw);
+  }
+  function displayText(el, raw, ui) {
+    if (el.getAttribute("data-indigo-format") === "number") {
+      if (typeof raw === "number" && isFinite(raw)) return String(raw);
+      if (typeof raw === "string") {
+        var m = /^\s*-?\d+(\.\d+)?/.exec(raw);
+        if (m) return m[0].trim();
+      }
+    }
+    return plainText(raw, ui);
+  }
   function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
 
   var devices = {};    // id -> { id, marks: [{el,key}], seq }
@@ -233,7 +250,7 @@
         if (!states || typeof states !== "object") { markBad(m.el, "device " + d.id + " returned no states"); return; }
         if (!has(states, m.key)) { markBad(m.el, "device " + d.id + " has no state '" + m.key + "'"); return; }
         var raw = states[m.key], ui = states[m.key + ".ui"];
-        var shown = typeof ui === "string" && ui !== "" ? ui : show(raw);
+        var shown = displayText(m.el, raw, ui);
         if (trouble) markTrouble(m.el, raw, shown, trouble);
         else markOk(m.el, raw, shown);
       });
@@ -251,7 +268,7 @@
         v.els.forEach(function (el) { markBad(el, "variable " + v.id + " returned no value"); });
         return;
       }
-      v.els.forEach(function (el) { markOk(el, obj.value, show(obj.value)); });
+      v.els.forEach(function (el) { markOk(el, obj.value, displayText(el, obj.value)); });
     }, function (err) {
       if (seq !== v.seq) return;
       var reason = /^HTTP 404/.test(err.message) ? "variable " + v.id + " not found" : err.message;
@@ -573,6 +590,26 @@
     return s > 0 ? s : Math.max(Math.abs(r[0]) * 0.1, 1);
   }
 
+  // "Nice" axis: step is 1, 2, 2.5 or 5 times a power of ten; the axis is
+  // extended to the enclosing multiples of the step. Ticks run top to bottom.
+  function niceAxis(lo, hi) {
+    if (hi === lo) { var pad = Math.max(Math.abs(lo) * 0.1, 1); lo -= pad; hi += pad; }
+    // Smallest nice step that keeps the axis at 6 gridlines or fewer.
+    var mag = Math.pow(10, Math.floor(Math.log((hi - lo) / 10) / Math.LN10));
+    var mults = [1, 2, 2.5, 5], step = mag, nlo = lo, nhi = hi, i, tries;
+    for (tries = 0; tries < 40; tries++) {
+      step = mag * Math.pow(10, Math.floor(tries / 4)) * mults[tries % 4];
+      nlo = Math.floor(lo / step + 1e-9) * step;
+      nhi = Math.ceil(hi / step - 1e-9) * step;
+      if (Math.round((nhi - nlo) / step) + 1 <= 6) break;
+    }
+    var dec = 0;
+    while (dec < 8 && Math.abs(step * Math.pow(10, dec) - Math.round(step * Math.pow(10, dec))) > 1e-7) dec++;
+    var count = Math.round((nhi - nlo) / step), ticks = [];
+    for (i = count; i >= 0; i--) ticks.push(nlo + i * step);
+    return { lo: nlo, hi: nhi, ticks: ticks, labels: ticks.map(function (t) { return t.toFixed(dec); }) };
+  }
+
   function needsSeparateScales(model) {
     var rs = model.filter(function (m) { return m.drawable && m.d.type !== "bool"; })
       .map(function (m) { return range(m.d); });
@@ -637,28 +674,34 @@
     if (nums.length && shared) {
       sharedR = [Math.min.apply(null, ranges.map(function (r) { return r[0]; })),
                  Math.max.apply(null, ranges.map(function (r) { return r[1]; }))];
-      if (sharedR[1] === sharedR[0]) { var pad = Math.max(Math.abs(sharedR[0]) * 0.1, 1); sharedR = [sharedR[0] - pad, sharedR[1] + pad]; }
+      var axis = niceAxis(sharedR[0], sharedR[1]);
+      sharedR = [axis.lo, axis.hi];
     }
     var padL = 6;
-    var ticks = [];
     if (sharedR) {
-      for (var i = 0; i <= 4; i++) ticks.push(sharedR[1] - (sharedR[1] - sharedR[0]) * i / 4);
-      var maxLen = Math.max.apply(null, ticks.map(function (t) { return fmtNum(t).length; }));
+      var maxLen = Math.max.apply(null, axis.labels.map(function (t) { return t.length; }));
       padL = Math.ceil(maxLen * fs * 0.6) + 8;
     }
     var padR = 8, iw = W - padL - padR;
     function X(t) { return padL + (Math.min(Math.max(t, t0), t1) - t0) / span * iw; }
 
     // grid and y labels
-    for (var g = 0; g <= 4; g++) {
-      var gy = padT + ih * g / 4;
-      svg.appendChild(svgEl("line", { x1: padL, x2: W - padR, y1: gy, y2: gy, stroke: st.grid, "stroke-opacity": st.gridOpacity, "stroke-width": 1 }));
-      if (sharedR) {
-        var yl = svgEl("text", { x: padL - 4, y: gy + fs * 0.35, "text-anchor": "end" });
-        yl.textContent = fmtNum(ticks[g]);
+    var gridLines = [];
+    if (sharedR) {
+      axis.ticks.forEach(function (t, k) {
+        gridLines.push({ y: padT + ih * (sharedR[1] - t) / (sharedR[1] - sharedR[0]), label: axis.labels[k] });
+      });
+    } else {
+      for (var g = 0; g <= 4; g++) gridLines.push({ y: padT + ih * g / 4, label: null });
+    }
+    gridLines.forEach(function (gl) {
+      svg.appendChild(svgEl("line", { x1: padL, x2: W - padR, y1: gl.y, y2: gl.y, stroke: st.grid, "stroke-opacity": st.gridOpacity, "stroke-width": 1 }));
+      if (gl.label !== null) {
+        var yl = svgEl("text", { x: padL - 4, y: gl.y + fs * 0.35, "text-anchor": "end" });
+        yl.textContent = gl.label;
         svg.appendChild(yl);
       }
-    }
+    });
     // time axis labels at the bottom
     var withDate = span > 86400;
     var nSeg = W < 520 ? (withDate ? 1 : 2) : 3;

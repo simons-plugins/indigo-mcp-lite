@@ -166,7 +166,7 @@ def test_startup_refreshes_an_old_runtime_page(fake_indigo, tmp_path):
     assert OLD_RUNTIME not in text
     plugin.logger.exception.assert_not_called()
     infos = [c.args[0] for c in plugin.logger.info.call_args_list]
-    assert "Saved pages: 1 refreshed, 0 left unchanged (see warnings)" in infos
+    assert "Saved pages: 1 refreshed" in infos
     page = PageStore(indigo_module=fake_indigo, plugin_folder=str(BUNDLE)).get({"name": "kitchen"})
     assert (page["title"], page["description"], page["html"], page["css"]) == (
         'A "b" & c', "the kitchen", "<p>keep me</p>", ".a{color:red}")

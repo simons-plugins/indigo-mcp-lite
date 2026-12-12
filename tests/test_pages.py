@@ -1286,7 +1286,7 @@ def test_refresh_logs_exactly_one_info_line_when_something_was_refreshed(ctx):
     save_log_count = len(ctx.log.lines)
     ctx.store.refresh()
     infos = [m for level, m in ctx.log.lines[save_log_count:] if level == "info"]
-    assert infos == ["Saved pages: 1 refreshed, 0 left unchanged (see warnings)"]
+    assert infos == ["Saved pages: 1 refreshed"]
 
 
 def test_refresh_logs_nothing_when_there_are_no_lite_pages_or_all_are_current(ctx):
@@ -1546,3 +1546,199 @@ def test_a_failed_delete_is_a_friendly_error_and_the_page_stays_listed(ctx, monk
     assert not isinstance(exc.value, OSError)
     assert "could not be deleted" in str(exc.value) and "denied" in str(exc.value)
     assert [p["name"] for p in ctx.store.list({})["pages"]] == ["kitchen"]
+
+
+# =============================================================================
+# Live value preview and data-indigo-format
+# =============================================================================
+
+
+class _Var:
+    def __init__(self, value):
+        self.value = value
+
+
+class _ExplodingStates(dict):
+    def __getitem__(self, key):
+        if key == "bad":
+            raise RuntimeError("state read exploded")
+        return super().__getitem__(key)
+
+
+@pytest.fixture
+def vctx(ctx):
+    ctx.indigo.devices[20] = RelayDevice(20, states={
+        "sensorValue": 19.0, "sensorValue.ui": "19.0 °C",
+        "power": 5, "power.ui": "5 W",
+        "humidity": "63%", "humidity.ui": "63%",
+        "temp": "19.0 °C",
+        "mode": "heating", "mode.ui": "Heating",
+        "count": 7,
+        "onOffState": True, "lamp": False,
+        "nothing": None,
+        "neg": -3.5, "neg.ui": "-3.5 °C",
+    })
+    ctx.indigo.variables[11] = _Var("home")
+    ctx.indigo.variables[12] = _Var("63%")
+    ctx.indigo.variables[13] = _Var(None)
+    return ctx
+
+
+def _shows(ctx, html):
+    result = save(ctx, html=html)
+    return {(e["mark"], e.get("format")): e for e in result["values"]}, result
+
+
+def _state(key, fmt=None):
+    extra = f' data-indigo-format="{fmt}"' if fmt else ""
+    return f'<span data-indigo-state="20:{key}"{extra}></span>'
+
+
+def test_preview_shows_the_display_text_when_the_device_has_one(vctx):
+    entries, result = _shows(vctx, _state("sensorValue"))
+    assert entries[("20:sensorValue", None)]["shows"] == "19.0 °C"
+    assert "do not add one" in result["values_note"]
+
+
+def test_preview_falls_back_to_the_raw_value_without_display_text(vctx):
+    entries, _ = _shows(vctx, _state("count"))
+    assert entries[("20:count", None)]["shows"] == "7"
+
+
+def test_preview_shows_a_bool_as_on_off(vctx):
+    entries, _ = _shows(vctx, _state("onOffState") + _state("lamp"))
+    assert entries[("20:onOffState", None)]["shows"] == "on"
+    assert entries[("20:lamp", None)]["shows"] == "off"
+
+
+def test_preview_shows_none_as_empty(vctx):
+    entries, _ = _shows(vctx, _state("nothing") + '<span data-indigo-variable="13"></span>')
+    assert entries[("20:nothing", None)]["shows"] == ""
+    assert entries[("variable 13", None)]["shows"] == ""
+
+
+@pytest.mark.parametrize("key,expected", [
+    ("sensorValue", "19"),     # float: as the browser prints it
+    ("power", "5"),            # int (display text "5 W" is not used)
+    ("temp", "19.0"),          # string with a leading number and a unit
+    ("humidity", "63"),
+    ("neg", "-3.5"),
+])
+def test_number_format_shows_only_the_number(vctx, key, expected):
+    entries, _ = _shows(vctx, _state(key, "number"))
+    entry = entries[(f"20:{key}", "number")]
+    assert entry["shows"] == expected and entry["format"] == "number"
+
+
+def test_number_format_falls_back_to_the_display_text_when_there_is_no_number(vctx):
+    entries, _ = _shows(vctx, _state("mode", "number") + _state("onOffState", "number"))
+    assert entries[("20:mode", "number")]["shows"] == "Heating"
+    assert entries[("20:onOffState", "number")]["shows"] == "on"  # a bool is not a number
+
+
+def test_preview_covers_variables_with_and_without_number_format(vctx):
+    html = ('<span data-indigo-variable="11"></span><span data-indigo-variable="12"></span>'
+            '<span data-indigo-variable="12" data-indigo-format="number"></span>')
+    entries, _ = _shows(vctx, html)
+    assert entries[("variable 11", None)]["shows"] == "home"
+    assert entries[("variable 12", None)]["shows"] == "63%"
+    assert entries[("variable 12", "number")]["shows"] == "63"
+
+
+def test_one_preview_entry_per_distinct_mark(vctx):
+    entries, result = _shows(vctx, _many(_state("count"), 4) + _many('<span data-indigo-variable="11"></span>', 3)
+                             + _state("count", "number"))
+    assert len(result["values"]) == 3 == len(entries)
+    assert result["marks"] == 8
+
+
+def test_preview_is_capped_at_150_with_a_truncation_count(vctx):
+    vctx.indigo.devices[21] = RelayDevice(21, states={f"k{i}": i for i in range(152)})
+    html = "".join(f'<span data-indigo-state="21:k{i}"></span>' for i in range(152))
+    result = save(vctx, html=html)
+    assert len(result["values"]) == 150 and result["values_truncated"] == 2
+    assert result["values"][0] == {"mark": "21:k0", "shows": "0"}
+    exact = save(vctx, name="exact", html="".join(f'<span data-indigo-state="21:k{i}"></span>' for i in range(150)))
+    assert len(exact["values"]) == 150 and "values_truncated" not in exact
+
+
+def test_a_value_that_cannot_be_read_gets_an_error_entry_and_the_page_is_still_saved(vctx):
+    vctx.indigo.devices[22] = RelayDevice(22, states=_ExplodingStates({"bad": 1, "good": 2}))
+    vctx.indigo.variables[14] = object()  # no .value
+    result = save(vctx, html='<span data-indigo-state="22:bad"></span><span data-indigo-state="22:good"></span>'
+                  '<span data-indigo-variable="14"></span>')
+    by_mark = {e["mark"]: e for e in result["values"]}
+    assert "state read exploded" in by_mark["22:bad"]["error"] and "shows" not in by_mark["22:bad"]
+    assert by_mark["22:good"]["shows"] == "2"
+    assert "AttributeError" in by_mark["variable 14"]["error"]
+    assert (vctx.folder / "lite-kitchen.html").exists()
+
+
+def test_no_preview_is_returned_without_value_marks(vctx):
+    result = save(vctx)
+    assert "values" not in result and "values_note" not in result
+
+
+def test_preview_reuses_the_fetched_objects(vctx):
+    reads = []
+
+    class Counting(dict):
+        def __getitem__(self, key):
+            reads.append(key)
+            return super().__getitem__(key)
+    vctx.indigo.devices = Counting(vctx.indigo.devices)
+    vctx.indigo.variables = Counting(vctx.indigo.variables)
+    save(vctx, html=_many(_state("count"), 3) + _many('<span data-indigo-variable="11"></span>', 3))
+    assert sorted(reads) == [11, 20]
+
+
+# -- data-indigo-format --------------------------------------------------------------------
+
+
+def test_format_number_is_accepted_on_state_and_variable_marks(vctx):
+    save(vctx, html=_state("count", "number") + '<span data-indigo-variable="11" data-indigo-format="number"></span>')
+
+
+@pytest.mark.parametrize("value", ["text", "Number", "", "decimal"])
+def test_any_other_format_value_is_refused(vctx, value):
+    refused(vctx, 'the only value is "number"', html=f'<span data-indigo-state="20:count" '
+            f'data-indigo-format="{value}"></span>')
+
+
+def test_format_on_an_unmarked_element_is_refused(vctx):
+    refused(vctx, "only works on an element that also has data-indigo-state or data-indigo-variable",
+            html='<span data-indigo-format="number"></span>')
+
+
+def test_format_on_chart_and_action_elements_is_refused(vctx):
+    refused(vctx, "only works on an element that also has", html=CHART.replace("<div", '<div data-indigo-format="number"'))
+    refused(vctx, "only works on an element that also has",
+            html=_button(1).replace("<button", '<button data-indigo-format="number"'))
+
+
+def test_format_is_not_confused_with_an_unknown_mark(vctx):
+    msg = refused(vctx, "unknown mark", html='<span data-indigo-formatt="number"></span>')
+    assert "data-indigo-format>" not in msg.replace("data-indigo-formatt", "")
+
+
+def test_the_validator_reports_the_format_on_the_mark():
+    _, marks = check_fragment('<span data-indigo-state="1:a" data-indigo-format="number"></span>'
+                              '<span data-indigo-variable="2"></span>')
+    assert [m["format"] for m in marks] == ["number", None]
+
+
+# -- description guidance ----------------------------------------------------------------------
+
+
+def test_save_page_description_carries_the_unit_and_fixed_text_guidance():
+    captured = {}
+
+    class H:
+        def register_tool(self, name, description, **_k):
+            captured[name] = description
+    pages.register(H(), indigo_module=SimpleNamespace())
+    text = captured["save_page"]
+    for phrase in ("already includes its unit", "do not write a unit", "`values` list", 'data-indigo-format="number"',
+                   '"on"/"off"', "data-indigo-value", "Only marked elements are live", "goes stale",
+                   "label them with the time"):
+        assert phrase in text, phrase

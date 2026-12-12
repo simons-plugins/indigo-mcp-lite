@@ -45,6 +45,73 @@ _SCRIPT_OPEN = "<!--lite:body-end-->\n<script>"
 _SCRIPT_CLOSE = "</script>\n</body></html>\n"
 
 
+MAX_PREVIEWS = 150
+_LEADING_NUMBER_RE = re.compile(r"\s*-?\d+(\.\d+)?")
+
+
+def _text(value):
+    """What the runtime shows for a raw value: bool as on/off, None as empty."""
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if value is None:
+        return ""
+    if isinstance(value, float):
+        return _float_text(value)
+    return str(value)
+
+
+def _float_text(value):
+    """A float as the page's script prints it: the browser shows 19.0 as
+    "19", so the preview must too or it would mislead the model."""
+    if value.is_integer() and abs(value) < 1e15:
+        return str(int(value))
+    return str(value)
+
+
+def _number_only(raw):
+    """The bare number for ``data-indigo-format="number"``, or None when the
+    value has none (the runtime then falls back to the normal display text).
+    Mirrors the JS side: an int or float (not bool) is shown as the browser
+    prints it (19.0 as "19");
+    a string yields its leading numeric part (``-?\\d+(\\.\\d+)?``, e.g.
+    "19.0 \u00b0C" gives "19.0")."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, float):
+        return _float_text(raw)
+    if isinstance(raw, int):
+        return str(raw)
+    if isinstance(raw, str):
+        match = _LEADING_NUMBER_RE.match(raw)
+        if match:
+            return match.group(0).strip()
+    return None
+
+
+def _state_text(states, key, fmt):
+    """What a data-indigo-state element shows now: the number-only form for
+    format=number when there is one, else the ``<key>.ui`` display text when
+    the device has that key, else the raw value."""
+    raw = states[key]
+    if fmt == "number":
+        number = _number_only(raw)
+        if number is not None:
+            return number
+    ui_key = f"{key}.ui"
+    if ui_key in states:
+        return _text(states[ui_key])
+    return _text(raw)
+
+
+def _variable_text(var, fmt):
+    raw = var.value
+    if fmt == "number":
+        number = _number_only(raw)
+        if number is not None:
+            return number
+    return _text(raw)
+
+
 class _Fault(Exception):
     """A lookup that itself failed (not 'no such object')."""
 
@@ -287,7 +354,8 @@ class PageStore:
         frag_problems, marks = check_fragment(fragment)
         problems.extend(frag_problems)
         problems.extend(check_css_argument(css))
-        problems.extend(self._check_marks(marks, self._lock_buttons_allowed()))
+        previews = []
+        problems.extend(self._check_marks(marks, self._lock_buttons_allowed(), previews))
         if problems:
             _raise_problems(problems)
 
@@ -300,9 +368,16 @@ class PageStore:
         existed = self._require_ours_or_absent(path, name)
         self._write_atomic(path, document)
         self._log.info(f"saved page {name!r} at {self._address(name)}" + (" (replaced)" if existed else ""))
-        return {"name": name, "address": self._address(name), "replaced_existing": existed,
-                "marks": len(marks), "bytes": len(document.encode("utf-8")),
-                "note": "Open it from dom.io or at the address on this Indigo server (sign-in required)."}
+        result = {"name": name, "address": self._address(name), "replaced_existing": existed,
+                  "marks": len(marks), "bytes": len(document.encode("utf-8")),
+                  "note": "Open it from dom.io or at the address on this Indigo server (sign-in required)."}
+        if previews:
+            result["values"] = previews[:MAX_PREVIEWS]
+            if len(previews) > MAX_PREVIEWS:
+                result["values_truncated"] = len(previews) - MAX_PREVIEWS
+            result["values_note"] = ("what each live value shows now; where the text already includes a unit, "
+                                     "do not add one in the page")
+        return result
 
     def _require_ours_or_absent(self, path, name):
         if os.path.islink(path):
@@ -360,8 +435,13 @@ class PageStore:
                               f"({type(exc).__name__}: {exc}); treating it as off")
             return False
 
-    def _check_marks(self, marks, allow_lock_buttons=False):
+    def _check_marks(self, marks, allow_lock_buttons=False, previews=None):
+        """Problems with the marks. When ``previews`` is a list, one entry per
+        distinct value mark is appended to it (what the runtime will show now),
+        from the objects already fetched here."""
         problems = []
+        variables = {}
+        previewed = set()
         devices = {}
         reported = set()
         columns_cache = {}
@@ -393,15 +473,22 @@ class PageStore:
             kind = mark["kind"]
             if kind == "variable":
                 var_id = mark["variable"]
-                if ("variable", var_id) in reported:
-                    continue
-                reported.add(("variable", var_id))
-                try:
-                    if self._lookup("variables", var_id) is None:
+                if var_id not in variables:
+                    try:
+                        variables[var_id] = (self._lookup("variables", var_id), None)
+                    except _Fault as exc:
+                        variables[var_id] = (None, str(exc))
+                var, fault = variables[var_id]
+                if ("variable", var_id) not in reported:
+                    reported.add(("variable", var_id))
+                    if fault:
+                        problems.append(f"could not check variable {var_id}: the lookup itself failed ({fault}). "
+                                        "This is a server problem, not a mistake in your page; try again later")
+                    elif var is None:
                         problems.append(f"variable {var_id} does not exist")
-                except _Fault as exc:
-                    problems.append(f"could not check variable {var_id}: the lookup itself failed ({exc}). "
-                                    "This is a server problem, not a mistake in your page; try again later")
+                if var is not None and previews is not None:
+                    self._preview(previews, previewed, f"variable {var_id}", mark.get("format"),
+                                  lambda var=var: _variable_text(var, mark.get("format")))
                 continue
             dev = describe(mark["device"])
             if dev is None:
@@ -417,6 +504,9 @@ class PageStore:
                 if not present:
                     problems.append(f"device {mark['device']} has no state {mark['state']!r} "
                                     f"(its states: {_id_state_hint(states)})")
+                elif previews is not None:
+                    self._preview(previews, previewed, f"{mark['device']}:{mark['state']}", mark.get("format"),
+                                  lambda states=states: _state_text(states, mark["state"], mark.get("format")))
             elif kind == "action":
                 why = action_refusal(dev, allow_lock_buttons)
                 if why:
@@ -424,6 +514,24 @@ class PageStore:
             elif kind == "chart":
                 problems.extend(self._check_chart(mark, columns_cache, history_state))
         return problems
+
+    @staticmethod
+    def _preview(previews, previewed, label, fmt, compute):
+        """Append one preview entry per distinct (mark, format)."""
+        key = (label, fmt)
+        if key in previewed:
+            return
+        previewed.add(key)
+        entry = {"mark": label}
+        if fmt:
+            entry["format"] = fmt
+        try:
+            entry["shows"] = compute()
+        except Exception as exc:  # pylint: disable=broad-except
+            # Existence was already checked; a value that cannot be read must
+            # not fail the save, but it must not look like an empty value.
+            entry["error"] = f"{type(exc).__name__}: {exc}"[:80]
+        previews.append(entry)
 
     def _check_chart(self, mark, columns_cache, history_state):
         dev_id = mark["device"]
@@ -649,8 +757,10 @@ class PageStore:
             summary["refreshed"].append(entry)
         unchanged = len(summary["left_alone"]) + len(summary["unreadable"]) + len(summary["failed"])
         if summary["refreshed"] or unchanged:
-            self._log.info(f"Saved pages: {len(summary['refreshed'])} refreshed, {unchanged} left unchanged "
-                           "(see warnings)")
+            line = f"Saved pages: {len(summary['refreshed'])} refreshed"
+            if unchanged:
+                line += f", {unchanged} left unchanged (see warnings)"
+            self._log.info(line)
         return summary
 
 
@@ -682,7 +792,13 @@ _SAVE_DESCRIPTION = (
     "data-device=\"1234\">Lamp</button> (locks and garage/door controllers are refused unless the 'Allow lock buttons on pages' plugin preference is on). Style charts with CSS custom "
     "properties set on the chart element (--chart-color-1 to --chart-color-8, --chart-text, --chart-grid, "
     "--chart-font-size, --chart-line-width) and the classes lite-legend, lite-legend-item and lite-stale; the "
-    "runtime sets data-indigo-value (the raw value) on state/variable elements for CSS selectors. Limits per "
+    "runtime sets data-indigo-value (the raw value) on state/variable elements for CSS selectors. A live value shows Indigo's display text, which often already includes its unit (\"19.0 \u00b0C\", "
+    "\"63%\"): do not write a unit after it; check the `values` list in the save result and resave if a unit is "
+    "doubled, or add data-indigo-format=\"number\" to a state/variable element to get the bare number when you "
+    "style the unit yourself. On/off states show \"on\"/\"off\"; the raw value is on data-indigo-value for CSS. "
+    "Only marked elements are live: any other text you write (totals, counts, lists of devices in some state) is "
+    "fixed at save time and goes stale, so leave such summaries out or label them with the time they were worked "
+    "out. Limits per "
     "page: 24 charts, 300 state+variable marks, 60 buttons. `name` is lowercase letters, digits and dashes (max 40). Saving an existing name "
     "replaces that page; use get_page first to edit one. Returns the address."
 )
