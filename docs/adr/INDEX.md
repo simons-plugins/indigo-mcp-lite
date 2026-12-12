@@ -7,3 +7,4 @@ ADRs follow MADR 4.0.0 (https://adr.github.io/madr/).
 | [0001](0001-fts5-not-vector-search.md) | FTS5, not vector search — rely on Claude-side synonym expansion | Accepted |
 | [0002](0002-infer-device-references-from-plugin-props.md) | Infer device references from plugin action prop values, reported as a distinct role | Accepted |
 | [0003](0003-extension-layer-on-indigo-2026-1.md) | On Indigo 2026.1+, lite registers only its extension tools; the server's built-in MCP is the general surface | Accepted |
+| [0004](0004-mcp-apps-views-on-lite-tools.md) | A lite tool may carry an MCP Apps view, as bundled self-contained HTML that only calls lite's own tools | Accepted |
