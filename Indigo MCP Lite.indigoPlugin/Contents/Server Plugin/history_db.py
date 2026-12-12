@@ -359,6 +359,60 @@ class HistoryDB:
         cannot be smuggled into the quoted identifier.
         """
         table_name = f"device_history_{device_id}"
+        columns_info = self._require_columns(device_id)
+        match = self._match_column(device_id, columns_info, column)
+        return self._query_column(device_id, table_name, match, time_range)
+
+    def query_history_multi(self, device_id, columns, time_range="24h"):
+        """Query several columns of one device over one window.
+
+        The column metadata is read once. Returns one entry per
+        requested column, in order: the ``query_history`` result plus
+        ``"column"`` (exact-case name) on success, or
+        ``{"column": <as requested>, "error": <message>}`` for a column
+        that failed (unknown name, query error). Device-level failures
+        (no table, connection failure on the metadata lookup) raise, as
+        in ``query_history``."""
+        table_name = f"device_history_{device_id}"
+        columns_info = self._require_columns(device_id)
+        out = []
+        for requested in columns:
+            try:
+                match = self._match_column(device_id, columns_info, requested)
+                result = self._query_column(device_id, table_name, match, time_range)
+                out.append({"column": match["name"], **result})
+            except ValueError as exc:
+                # Expected, already-friendly failures (unknown column).
+                out.append({"column": requested, "error": str(exc)})
+            except Exception as exc:
+                out.append({"column": requested,
+                            "error": f"{type(exc).__name__}: {exc}"})
+        return out
+
+    def _require_columns(self, device_id):
+        columns_info = self.get_columns(device_id)
+        if not columns_info:
+            raise ValueError(
+                f"no SQL Logger history for device {device_id} "
+                f"(table device_history_{device_id} missing or unreadable)"
+            )
+        return columns_info
+
+    @staticmethod
+    def _match_column(device_id, columns_info, column):
+        match = next(
+            (c for c in columns_info if c["name"].lower() == column.lower()),
+            None,
+        )
+        if match is None:
+            available = ", ".join(c["name"] for c in columns_info)
+            raise ValueError(
+                f"column {column!r} not found for device {device_id}; "
+                f"available: {available}"
+            )
+        return match
+
+    def _query_column(self, device_id, table_name, match, time_range):
         bucket_seconds = RANGE_BUCKETS.get(time_range)
         delta = RANGE_DELTAS.get(time_range, timedelta(hours=24))
 
@@ -370,22 +424,6 @@ class HistoryDB:
             start_time = datetime.now(timezone.utc) - delta
         start_ts = start_time.strftime("%Y-%m-%d %H:%M:%S")
 
-        columns_info = self.get_columns(device_id)
-        if not columns_info:
-            raise ValueError(
-                f"no SQL Logger history for device {device_id} "
-                f"(table {table_name} missing or unreadable)"
-            )
-        match = next(
-            (c for c in columns_info if c["name"].lower() == column.lower()),
-            None,
-        )
-        if match is None:
-            available = ", ".join(c["name"] for c in columns_info)
-            raise ValueError(
-                f"column {column!r} not found for device {device_id}; "
-                f"available: {available}"
-            )
         col_type = match["type"]
         column = match["name"]  # exact case from DB — the only string used in SQL
 
@@ -401,13 +439,31 @@ class HistoryDB:
                 # Numeric data with bucketing
                 points = self._query_bucketed(table_name, column, start_ts, bucket_seconds)
 
+            # SQL Logger only writes on change, so the value in force at
+            # the window start may predate it. A failed lookup is
+            # reported, never collapsed into "no earlier value".
+            extra = {}
+            try:
+                before = self._query_before(
+                    table_name, column, start_ts, col_type, bucket_seconds)
+            except Exception as e:
+                self.logger.error(
+                    f"Error querying value before window for device "
+                    f"{device_id}, column {column}: {e}")
+                before = None
+                extra["before_error"] = str(e)
+
             if not points:
                 return {
                     "points": [],
                     "min": None,
                     "max": None,
+                    # `current` is a value from inside the window or None;
+                    # the earlier value lives in `before` (with its time).
                     "current": None,
                     "type": col_type,
+                    "before": before,
+                    **extra,
                 }
 
             values = [p["v"] for p in points if p["v"] is not None]
@@ -419,6 +475,8 @@ class HistoryDB:
                     "max": None,
                     "current": values[-1] if values else None,
                     "type": col_type,
+                    "before": before,
+                    **extra,
                 }
             return {
                 "points": points,
@@ -426,10 +484,70 @@ class HistoryDB:
                 "max": max(values) if values else None,
                 "current": values[-1] if values else None,
                 "type": col_type,
+                "before": before,
+                **extra,
             }
         except Exception as e:
             self.logger.error(f"Error querying history for device {device_id}, column {column}: {e}")
             raise
+
+    def _query_before(self, table_name, column, start_ts, col_type, bucket_seconds):
+        """Last non-null value strictly before ``start_ts`` as
+        ``{"t", "v"}`` (same value conversion as the window points), or
+        None when there is no earlier row at all.
+
+        For numeric/bool columns the newest few earlier rows are read and
+        the newest one that converts wins, so one stray non-numeric row
+        cannot hide a good older value. Raises (never returns None) on a
+        query failure, a malformed row, or when rows existed but none
+        converted: "no earlier value" must mean there really is none."""
+        limit = 1 if col_type == "text" else 20
+        if self.db_type == "sqlite":
+            sql = (
+                f'SELECT strftime("%s", ts) as epoch, "{column}" '
+                f'FROM "{table_name}" '
+                f'WHERE ts < ? AND "{column}" IS NOT NULL '
+                f'ORDER BY ts DESC LIMIT {limit}'
+            )
+        else:
+            sql = (
+                f'SELECT {self._pg_epoch()}::bigint as epoch, "{column}" '
+                f'FROM "{table_name}" '
+                f'WHERE ts < %s AND "{column}" IS NOT NULL '
+                f'ORDER BY ts DESC LIMIT {limit}'
+            )
+        _, rows = self._execute(sql, (start_ts,))
+        if not rows:
+            return None
+        bad_values = []
+        for row in rows:
+            # psql --unaligned trims trailing NULL fields.
+            if len(row) < 2 or row[0] is None or row[0] == "":
+                raise ValueError(f"malformed earlier row {tuple(row)!r}")
+            raw = row[1]
+            if raw is None:
+                raise ValueError(f"malformed earlier row {tuple(row)!r}")
+            try:
+                epoch = int(row[0])
+            except (TypeError, ValueError):
+                raise ValueError(f"malformed earlier row {tuple(row)!r}")
+            if col_type == "text":
+                return {"t": epoch, "v": str(raw)}
+            if isinstance(raw, str) and raw.lower() in ("t", "true"):
+                return {"t": epoch, "v": 1.0}
+            if isinstance(raw, str) and raw.lower() in ("f", "false"):
+                return {"t": epoch, "v": 0.0}
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                bad_values.append(raw)
+                continue
+            if col_type != "bool" and bucket_seconds is not None:
+                value = round(value, 2)  # same as bucketed window points
+            return {"t": epoch, "v": value}
+        raise ValueError(
+            f"unconvertible earlier value(s) {bad_values[:3]!r} "
+            f"(none of the newest {len(rows)} earlier rows is numeric)")
 
     def _pg_epoch(self):
         """The epoch-extraction expression for the naive-local ``ts``.

@@ -154,7 +154,8 @@ class _GatedRegistrar:
 
 def register_all(handler, *, indigo_module, indexer=None,
                  history_db_provider=None, logger=None,
-                 legacy_tools=False, slim=None, allow_tag_delete=None, **_):
+                 legacy_tools=False, slim=None, allow_tag_delete=None,
+                 plugin_folder=None, **_):
     """Register every tool onto ``handler``.
 
     ``indexer`` is required for ``find_devices``; if it isn't
@@ -234,8 +235,11 @@ def register_all(handler, *, indigo_module, indexer=None,
     # friendly "not configured" tool-result error rather than a missing
     # tool, so agents can discover the capability and tell the user
     # what to configure.
+    # ``plugin_folder`` (the bundle path, ``self.pluginFolderPath``) lets
+    # history serve its MCP Apps view from Server Plugin/ui/.
     history.register(
-        handler, history_db_provider=history_db_provider or (lambda: None)
+        handler, history_db_provider=history_db_provider or (lambda: None),
+        plugin_folder=plugin_folder,
     )
     if slim:
         real_handler.relocated_tools = {
