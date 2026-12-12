@@ -381,8 +381,12 @@ class HistoryDB:
                 match = self._match_column(device_id, columns_info, requested)
                 result = self._query_column(device_id, table_name, match, time_range)
                 out.append({"column": match["name"], **result})
-            except Exception as exc:
+            except ValueError as exc:
+                # Expected, already-friendly failures (unknown column).
                 out.append({"column": requested, "error": str(exc)})
+            except Exception as exc:
+                out.append({"column": requested,
+                            "error": f"{type(exc).__name__}: {exc}"})
         return out
 
     def _require_columns(self, device_id):
@@ -454,7 +458,9 @@ class HistoryDB:
                     "points": [],
                     "min": None,
                     "max": None,
-                    "current": before["v"] if before else None,
+                    # `current` is a value from inside the window or None;
+                    # the earlier value lives in `before` (with its time).
+                    "current": None,
                     "type": col_type,
                     "before": before,
                     **extra,
@@ -488,31 +494,43 @@ class HistoryDB:
     def _query_before(self, table_name, column, start_ts, col_type, bucket_seconds):
         """Last non-null value strictly before ``start_ts`` as
         ``{"t", "v"}`` (same value conversion as the window points), or
-        None when there is no earlier row. Raises on query failure or an
-        unconvertible value."""
+        None when there is no earlier row at all.
+
+        For numeric/bool columns the newest few earlier rows are read and
+        the newest one that converts wins, so one stray non-numeric row
+        cannot hide a good older value. Raises (never returns None) on a
+        query failure, a malformed row, or when rows existed but none
+        converted: "no earlier value" must mean there really is none."""
+        limit = 1 if col_type == "text" else 20
         if self.db_type == "sqlite":
             sql = (
                 f'SELECT strftime("%s", ts) as epoch, "{column}" '
                 f'FROM "{table_name}" '
                 f'WHERE ts < ? AND "{column}" IS NOT NULL '
-                f'ORDER BY ts DESC LIMIT 1'
+                f'ORDER BY ts DESC LIMIT {limit}'
             )
         else:
             sql = (
                 f'SELECT {self._pg_epoch()}::bigint as epoch, "{column}" '
                 f'FROM "{table_name}" '
                 f'WHERE ts < %s AND "{column}" IS NOT NULL '
-                f'ORDER BY ts DESC LIMIT 1'
+                f'ORDER BY ts DESC LIMIT {limit}'
             )
         _, rows = self._execute(sql, (start_ts,))
+        if not rows:
+            return None
+        bad_values = []
         for row in rows:
             # psql --unaligned trims trailing NULL fields.
             if len(row) < 2 or row[0] is None or row[0] == "":
-                continue
+                raise ValueError(f"malformed earlier row {tuple(row)!r}")
             raw = row[1]
             if raw is None:
-                continue
-            epoch = int(row[0])
+                raise ValueError(f"malformed earlier row {tuple(row)!r}")
+            try:
+                epoch = int(row[0])
+            except (TypeError, ValueError):
+                raise ValueError(f"malformed earlier row {tuple(row)!r}")
             if col_type == "text":
                 return {"t": epoch, "v": str(raw)}
             if isinstance(raw, str) and raw.lower() in ("t", "true"):
@@ -522,11 +540,14 @@ class HistoryDB:
             try:
                 value = float(raw)
             except (TypeError, ValueError):
-                raise ValueError(f"unconvertible earlier value {raw!r}")
+                bad_values.append(raw)
+                continue
             if col_type != "bool" and bucket_seconds is not None:
                 value = round(value, 2)  # same as bucketed window points
             return {"t": epoch, "v": value}
-        return None
+        raise ValueError(
+            f"unconvertible earlier value(s) {bad_values[:3]!r} "
+            f"(none of the newest {len(rows)} earlier rows is numeric)")
 
     def _pg_epoch(self):
         """The epoch-extraction expression for the naive-local ``ts``.

@@ -155,6 +155,13 @@ def _capture_pg_sql(db, *responses):
     return seen, patch("history_db.subprocess.run", side_effect=fake_run)
 
 
+def _window_sql(seen):
+    """The window query (``ts >= ...``), picked by content, not position."""
+    hits = [q for q in seen if "ts >= '" in q]
+    assert len(hits) == 1, seen
+    return hits[0]
+
+
 def test_pg_text_column_uses_distinct_on_not_avg():
     db = HistoryDB(db_type="postgresql", logger=MagicMock())
     seen, patcher = _capture_pg_sql(
@@ -164,7 +171,7 @@ def test_pg_text_column_uses_distinct_on_not_avg():
     )
     with patcher:
         result = db.query_history(42, "operationstate", "24h")
-    query_sql = seen[-2]
+    query_sql = _window_sql(seen)
     assert "AVG(" not in query_sql
     assert "DISTINCT ON (bucket)" in query_sql
     assert 'ORDER BY bucket, ts DESC' in query_sql
@@ -182,7 +189,7 @@ def test_pg_numeric_still_uses_avg():
     )
     with patcher:
         result = db.query_history(42, "programprogress", "24h")
-    assert "AVG(" in seen[-2]
+    assert "AVG(" in _window_sql(seen)
     assert [p["v"] for p in result["points"]] == [40.0, 60.0]
 
 
@@ -198,8 +205,8 @@ def test_pg_epoch_extraction_interprets_ts_as_local():
     )
     with patcher:
         db.query_history(42, "onoffstate", "1h")
-    assert "EXTRACT(EPOCH FROM (ts AT TIME ZONE 'Europe/London'))" in seen[-2]
-    assert "EXTRACT(EPOCH FROM ts)" not in seen[-2]
+    assert "EXTRACT(EPOCH FROM (ts AT TIME ZONE 'Europe/London'))" in _window_sql(seen)
+    assert "EXTRACT(EPOCH FROM ts)" not in _window_sql(seen)
 
 
 def test_pg_bucketed_epoch_extraction_interprets_ts_as_local():
@@ -211,7 +218,7 @@ def test_pg_bucketed_epoch_extraction_interprets_ts_as_local():
     )
     with patcher:
         db.query_history(42, "sensorvalue", "24h")
-    assert "EXTRACT(EPOCH FROM (ts AT TIME ZONE 'Europe/London'))" in seen[-2]
+    assert "EXTRACT(EPOCH FROM (ts AT TIME ZONE 'Europe/London'))" in _window_sql(seen)
 
 
 def test_pg_window_start_is_local_wall_time():
@@ -227,7 +234,7 @@ def test_pg_window_start_is_local_wall_time():
     with patcher:
         db.query_history(42, "onoffstate", "1h")
     # WHERE ts >= '<start>' must be ~1h before *local* now, not UTC now.
-    start_str = seen[-2].split("ts >= '")[1].split("'")[0]
+    start_str = _window_sql(seen).split("ts >= '")[1].split("'")[0]
     start = datetime.strptime(start_str, "%Y-%m-%d %H:%M:%S")
     expected = datetime.now(ZoneInfo("Europe/London")).replace(tzinfo=None) - timedelta(hours=1)
     assert abs((start - expected).total_seconds()) < 30
@@ -249,8 +256,8 @@ def test_pg_custom_timezone_reaches_sql_and_window():
     )
     with patcher:
         db.query_history(42, "onoffstate", "1h")
-    assert "AT TIME ZONE 'Asia/Tokyo'" in seen[-2]
-    start_str = seen[-2].split("ts >= '")[1].split("'")[0]
+    assert "AT TIME ZONE 'Asia/Tokyo'" in _window_sql(seen)
+    start_str = _window_sql(seen).split("ts >= '")[1].split("'")[0]
     start = datetime.strptime(start_str, "%Y-%m-%d %H:%M:%S")
     expected = datetime.now(
         ZoneInfo("Asia/Tokyo")).replace(tzinfo=None) - timedelta(hours=1)
@@ -267,8 +274,8 @@ def test_pg_text_raw_path_keeps_strings():
     )
     with patcher:
         result = db.query_history(42, "operationstate", "1h")
-    assert "AVG(" not in seen[-1]
-    assert "AT TIME ZONE 'Europe/London'" in seen[-1]
+    assert "AVG(" not in _window_sql(seen)
+    assert "AT TIME ZONE 'Europe/London'" in _window_sql(seen)
     assert [p["v"] for p in result["points"]] == ["Run", "Ready"]
     assert result["current"] == "Ready"
 
@@ -526,7 +533,7 @@ def test_before_on_empty_window_sets_current_and_keeps_min_max_null(sparse_db):
     r = _db(sparse_db).query_history(7, "setpoint", "24h")
     assert r["points"] == []
     assert r["before"]["v"] == 19.0
-    assert r["current"] == 19.0
+    assert r["current"] is None  # current is only ever a value from inside the window
     assert r["min"] is None and r["max"] is None
 
 
@@ -544,7 +551,8 @@ def test_before_bool_and_text_conversion(sparse_db):
     db = _db(sparse_db)
     assert db.query_history(7, "onOff", "24h")["before"]["v"] == 1.0
     assert db.query_history(7, "mode", "24h")["before"]["v"] == "auto"
-    assert db.query_history(7, "mode", "24h")["current"] == "auto"
+    # `before` is not an in-window value, so it never becomes `current`
+    assert db.query_history(7, "mode", "24h")["current"] is None
 
 
 def test_before_is_strictly_before_window_start(sparse_db):
@@ -570,7 +578,7 @@ def test_before_lookup_failure_in_execute_layer(sparse_db):
     real = db._execute
 
     def flaky(sql, params=()):
-        if "LIMIT 1" in sql:
+        if "ORDER BY ts DESC LIMIT" in sql:  # only the before query has a LIMIT
             raise RuntimeError("db went away")
         return real(sql, params)
 
@@ -588,10 +596,10 @@ def test_pg_before_query_shape():
     with patcher:
         r = db.query_history(42, "setpoint", "24h")
     sql = seen[-1]
-    assert "ts < '" in sql and "ORDER BY ts DESC LIMIT 1" in sql
+    assert "ts < '" in sql and "ORDER BY ts DESC LIMIT 20" in sql
     assert "AT TIME ZONE 'Europe/London'" in sql and '"setpoint" IS NOT NULL' in sql
     assert r["before"] == {"t": 1753000000, "v": 19.5}
-    assert r["current"] == 19.5
+    assert r["current"] is None
 
 
 def test_pg_before_text_empty_string_is_a_real_value():
@@ -648,6 +656,8 @@ def test_tool_columns_per_column_query_error_is_per_series(sparse_db):
         {"device_id": 7, "columns": ["sensorValue", "onOff"], "time_range": "1h"},
         _provider(db))
     assert "bad read" in r["series"][0]["error"]
+    assert "RuntimeError" in r["series"][0]["error"]  # unexpected errors name their type
+    assert r["failed_columns"] == ["sensorValue"]
     assert r["series"][1]["type"] == "bool"
 
 
@@ -690,8 +700,12 @@ def test_tool_columns_argument_errors_are_friendly(sparse_db, args, match):
 
 
 def test_tool_eight_columns_allowed(sparse_db):
-    cols = ["sensorValue", "setpoint", "mode", "onOff", "fresh"]
-    assert len(_tool(sparse_db, columns=cols)["series"]) == 5
+    # exactly 8 names; the 3 unknown ones are per-series errors, not a rejection
+    cols = ["sensorValue", "setpoint", "mode", "onOff", "fresh", "x1", "x2", "x3"]
+    assert len(cols) == 8
+    r = _tool(sparse_db, columns=cols)
+    assert len(r["series"]) == 8
+    assert r["failed_columns"] == ["x1", "x2", "x3"]
 
 
 def test_tool_single_column_shape_unchanged_plus_before(sparse_db):
@@ -708,3 +722,125 @@ def test_tool_schema_required_is_device_id_only(mock_indigo):
     assert schema["required"] == ["device_id"]
     assert schema["properties"]["columns"]["maxItems"] == 8
     assert schema["properties"]["column"]["type"] == "string"
+
+
+# ----- review fixes: unconvertible `before`, malformed rows, failed_columns ---
+
+
+@pytest.fixture
+def odd_db(tmp_path):
+    """Device 9: `onlytext` has only non-numeric earlier rows, `mixed` has a
+    newer non-numeric earlier row over an older numeric one, `price` holds a
+    stored 18.456 before the window and a row inside it."""
+    path = str(tmp_path / "odd.sqlite")
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE device_history_9 (id INTEGER PRIMARY KEY, ts TIMESTAMP, "
+        "onlytext REAL, mixed REAL, price REAL)"
+    )
+    now = int(time.time())
+    rows = [
+        (1, _ts(now - 4 * 86400), "abc", 5.0, 18.456),
+        (2, _ts(now - 3 * 86400), "def", "oops", None),
+        (3, _ts(now - 600), None, None, 20.0),
+    ]
+    conn.executemany("INSERT INTO device_history_9 VALUES (?,?,?,?,?)", rows)
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_before_all_earlier_rows_unconvertible_is_an_error_not_null(odd_db):
+    r = _db(odd_db).query_history(9, "onlytext", "24h")
+    assert r["before"] is None
+    assert "unconvertible" in r["before_error"]
+
+
+def test_before_skips_unconvertible_newest_row_to_older_numeric(odd_db):
+    r = _db(odd_db).query_history(9, "mixed", "24h")
+    assert r["before"]["v"] == 5.0
+    assert abs(r["before"]["t"] - (time.time() - 4 * 86400)) < 5
+    assert "before_error" not in r
+
+
+def test_before_rounded_on_bucketed_range_raw_on_1h(odd_db):
+    db = _db(odd_db)
+    assert db.query_history(9, "price", "24h")["before"]["v"] == 18.46
+    assert db.query_history(9, "price", "1h")["before"]["v"] == 18.456
+
+
+def test_pg_before_all_unconvertible_is_error():
+    db = HistoryDB(db_type="postgresql", logger=MagicMock())
+    seen, patcher = _capture_pg_sql(
+        db, "num\tdouble precision\n", "", "1753000300\tabc\n1753000200\tdef\n")
+    with patcher:
+        r = db.query_history(42, "num", "24h")
+    assert r["before"] is None
+    assert "unconvertible" in r["before_error"]
+
+
+def test_pg_before_skips_unconvertible_newest_row():
+    db = HistoryDB(db_type="postgresql", logger=MagicMock())
+    seen, patcher = _capture_pg_sql(
+        db, "num\tdouble precision\n", "", "1753000300\tabc\n1753000200\t7.5\n")
+    with patcher:
+        r = db.query_history(42, "num", "24h")
+    assert r["before"] == {"t": 1753000200, "v": 7.5}
+    assert "before_error" not in r
+
+
+@pytest.mark.parametrize("stdout,expected", [("1753000000\tt\n", 1.0), ("1753000000\tf\n", 0.0)])
+def test_pg_before_boolean(stdout, expected):
+    db = HistoryDB(db_type="postgresql", logger=MagicMock())
+    seen, patcher = _capture_pg_sql(db, "flag\tboolean\n", "", stdout)
+    with patcher:
+        r = db.query_history(42, "flag", "24h")
+    assert r["before"] == {"t": 1753000000, "v": expected}
+    assert "before_error" not in r
+
+
+@pytest.mark.parametrize("stdout", ["\t5.0\n", "1753000000\n"])
+def test_pg_malformed_earlier_row_is_error_not_silent_null(stdout):
+    # empty epoch, or a short row (psql trimmed the trailing field)
+    db = HistoryDB(db_type="postgresql", logger=MagicMock())
+    seen, patcher = _capture_pg_sql(db, "num\tdouble precision\n", "", stdout)
+    with patcher:
+        r = db.query_history(42, "num", "24h")
+    assert r["before"] is None
+    assert "malformed" in r["before_error"]
+
+
+def test_text_column_failing_before_over_window_with_points(sqlite_db):
+    db = _db(sqlite_db)
+    db._query_before = MagicMock(side_effect=RuntimeError("psql exploded"))
+    r = db.query_history(42, "operationState", "1h")
+    assert r["points"]
+    assert r["before"] is None
+    assert "psql exploded" in r["before_error"]
+
+
+def test_empty_window_with_before_has_null_current(sparse_db):
+    r = _db(sparse_db).query_history(7, "setpoint", "24h")
+    assert r["points"] == []
+    assert r["current"] is None
+    assert r["before"]["v"] == 19.0 and isinstance(r["before"]["t"], int)
+
+
+def test_failed_columns_lists_exactly_the_failed(sparse_db):
+    r = _tool(sparse_db, columns=["sensorValue", "nope", "setpoint", "zip"])
+    assert r["failed_columns"] == ["nope", "zip"]
+    assert [e["column"] for e in r["series"] if "error" in e] == ["nope", "zip"]
+
+
+def test_failed_columns_absent_when_all_succeed(sparse_db):
+    assert "failed_columns" not in _tool(sparse_db, columns=["sensorValue", "setpoint"])
+
+
+def test_query_description_states_before_semantics():
+    from mcp_handler import MCPHandler
+    from tools import history
+    h = MCPHandler()
+    history.register(h, history_db_provider=lambda: None)
+    desc = h._tools["query_sql_logger"]["description"]
+    assert "last value LOGGED before the window" in desc
+    assert "Indigo server's own tools" in desc

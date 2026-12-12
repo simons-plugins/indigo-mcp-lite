@@ -8,6 +8,7 @@ self-contained and fails loudly (-32603) rather than serving nothing.
 import json
 import re
 import sqlite3
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -202,7 +203,51 @@ def test_gated_registrar_forwards_ui_description():
     assert handler._tools["x"]["ui_description"] == "extra"
 
 
-def test_view_script_handles_columns_and_before():
-    html = (BUNDLE / "Contents" / "Server Plugin" / "ui" / "history.html").read_text(encoding="utf-8")
-    for needle in ("columns", "before", "series"):
-        assert needle in html
+@pytest.fixture
+def contract_db(tmp_path):
+    """int + bool + text columns; one row before the 24h window, one inside."""
+    import datetime
+    path = str(tmp_path / "c.sqlite")
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE device_history_42 (id INTEGER PRIMARY KEY, ts TIMESTAMP, "
+                 "brightness INTEGER, flag BOOLEAN, state TEXT)")
+    now = time.time()
+
+    def ts(offset):
+        return datetime.datetime.fromtimestamp(now - offset, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+    conn.execute("INSERT INTO device_history_42 VALUES (1, ?, 10, 1, 'idle')", (ts(3 * 86400),))
+    conn.execute("INSERT INTO device_history_42 VALUES (2, ?, 50, 0, 'run')", (ts(600),))
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_view_wire_contract_through_tools_call(mock_indigo, contract_db):
+    """Pins what history.html reads: key sets, type strings, epoch SECONDS."""
+    db = HistoryDB(db_type="sqlite", logger=MagicMock(), sqlite_path=contract_db)
+    result = _rpc(_handler(mock_indigo, history_db=db), "tools/call", {
+        "name": "query_sql_logger",
+        "arguments": {"device_id": 42, "columns": ["brightness", "flag", "state", "nope"],
+                      "time_range": "24h"},
+    })["result"]
+    payload = json.loads(result["content"][0]["text"])
+    assert set(payload) == {"device_id", "time_range", "series", "failed_columns"}
+    assert payload["failed_columns"] == ["nope"]
+    by = {e["column"]: e for e in payload["series"]}
+    assert list(by) == ["brightness", "flag", "state", "nope"]
+
+    assert set(by["nope"]) == {"column", "error"}
+    now = time.time()
+    for name in ("brightness", "flag", "state"):
+        e = by[name]
+        assert set(e) == {"column", "points", "min", "max", "current", "type", "before"}
+        assert e["points"] and e["before"]
+        for p in [*e["points"], e["before"]]:
+            assert set(p) == {"t", "v"}
+            assert isinstance(p["t"], int) and not isinstance(p["t"], bool)
+            # epoch seconds (ms would be ~1.7e12), within a month of now
+            assert abs(p["t"] - now) < 31 * 86400
+    assert by["flag"]["type"] == "bool"
+    assert by["state"]["type"] == "text"
+    assert by["brightness"]["type"] == "int"

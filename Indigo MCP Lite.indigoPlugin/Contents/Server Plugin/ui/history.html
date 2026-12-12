@@ -16,8 +16,9 @@ button:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
 .row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 .chip { display: inline-flex; align-items: center; gap: 5px; }
 .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; border: 1px solid var(--muted); }
+.chip[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
 .chip[aria-pressed="true"] .dot { border-color: transparent; }
-#note, #host { color: var(--muted); margin: 0 0 8px; }
+#note, #cap, #host { color: var(--muted); margin: 0 0 8px; }
 #host { color: var(--err); }
 #plot { position: relative; }
 svg { display: block; width: 100%; touch-action: pan-y; }
@@ -43,6 +44,7 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
 <div class="row" id="ranges" role="group" aria-label="Time range"></div>
 <div class="row" id="chips" role="group" aria-label="Columns"></div>
 <p id="note" hidden></p>
+<p id="cap" hidden></p>
 <div id="plot"><svg id="svg" role="img" aria-label="History chart"></svg><div id="tip"></div></div>
 <div id="legend"></div>
 <div id="texts"></div>
@@ -57,7 +59,8 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
   };
   var RANGE_SECONDS = { "1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800, "30d": 2592000 };
   var BUCKET = { "6h": 120, "24h": 300, "7d": 1800, "30d": 10800 };  // 1h is raw: no bucket
-  var TIMEOUT_MS = 20000;
+  var TIMEOUT_MS = 60000;
+  var MAX_SERIES = 8;     // the server accepts at most 8 columns per call
   var H = 220, PAD = { l: 8, r: 8, t: 8, b: 20 };
 
   var theme = "light";
@@ -69,7 +72,7 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
   var order = [];         // keys in add order
   var columns = null;     // [{name,type}] or null
   var columnsErr = null;
-  var initialKeys = [], initialAwaitingHost = false, hostResult = null;
+  var initialKeys = [], initialAwaitingHost = false, hostResult = null, hostResultAt = 0, initialTimer = null;
   var seen = [];          // keys in first-seen order (colour fallback)
   var hover = null;       // x pixel or null
 
@@ -136,10 +139,20 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
         initialKeys = [];
         names.forEach(function (n) {
           var k = n.toLowerCase();
-          if (initialKeys.indexOf(k) < 0) initialKeys.push(k);
+          if (initialKeys.indexOf(k) >= 0) return;
+          if (!series[k] && order.length >= MAX_SERIES) return;
+          initialKeys.push(k);
           addSeries(n, false);
         });
         initialAwaitingHost = true;
+        clearInitialTimer();
+        initialTimer = setTimeout(function () {
+          initialTimer = null;
+          if (!initialAwaitingHost) return;
+          initialAwaitingHost = false;
+          initialKeys.forEach(function (k) { fail(series[k], "no result from host"); });
+          render();
+        }, TIMEOUT_MS);
         renderRanges();
         loadColumns();
         if (hostResult) applyHostResult();
@@ -147,10 +160,12 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
       }
     } else if (method === "ui/notifications/tool-result") {
       hostResult = params;
+      hostResultAt = Math.floor(Date.now() / 1000);
       if (initialKeys.length) applyHostResult();
     } else if (method === "ui/notifications/tool-cancelled") {
       if (initialKeys.length && initialAwaitingHost) {
         initialAwaitingHost = false;
+        clearInitialTimer();
         initialKeys.forEach(function (k) { fail(series[k], "tool call was cancelled"); });
         render();
       }
@@ -160,6 +175,9 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
   }
 
   // ---- data ------------------------------------------------------------
+  function clearInitialTimer() {
+    if (initialTimer !== null) { clearTimeout(initialTimer); initialTimer = null; }
+  }
   function toolErrorMessage(res) {
     var text = res && res.content && res.content[0] && res.content[0].text;
     var msg = text || "tool error";
@@ -177,16 +195,17 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
     return data;
   }
   function fail(s, msg) { if (s) { s.status = "error"; s.err = msg; s.data = null; } }
-  function setData(s, d) {
+  function setData(s, d, win) {
     // d: one column's result {points, before, ...} or {column, error}.
     if (d.error) { fail(s, String(d.error)); return; }
     if (!Array.isArray(d.points)) { fail(s, "unexpected result shape (no points list)"); return; }
     s.data = d;
+    s.win = win;  // the window this data was fetched for; drawing never goes past it
     s.err = null;
     s.status = d.points.length ? "ok" : (d.before ? "unchanged" : "empty");
     if (typeof d.column === "string" && d.column) s.name = d.column;
   }
-  function applyResult(targets, res) {
+  function applyResult(targets, res, win) {
     // Single shape ({points}) for one target, or multi shape ({series}).
     var data;
     try { data = parseJSON(res); } catch (e) { targets.forEach(function (s) { fail(s, e.message); }); return; }
@@ -197,34 +216,38 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
       });
       targets.forEach(function (s) {
         var e = by[s.key];
-        if (e) setData(s, e); else fail(s, "column missing from result");
+        if (e) setData(s, e, win); else fail(s, "column missing from result");
       });
     } else if (targets.length === 1) {
-      setData(targets[0], data);
+      setData(targets[0], data, win);
     } else {
       targets.forEach(function (s) { fail(s, "unexpected result shape (no series list)"); });
     }
   }
   function applyHostResult() {
     var r = hostResult;
+    var at = hostResultAt;
     hostResult = null;
     if (!initialAwaitingHost) return;
     initialAwaitingHost = false;
+    clearInitialTimer();
     var targets = initialKeys.map(function (k) { return series[k]; }).filter(Boolean);
     targets.forEach(function (s) { s.seq++; });
-    applyResult(targets, r);
+    applyResult(targets, r, { t1: at, t0: at - RANGE_SECONDS[range], range: range });
     render();
   }
   function load(targets, args) {
     // One query_sql_logger call for `targets`; stale replies are dropped.
     if (!targets.length) return;
     var seqs = targets.map(function (s) { s.status = "loading"; s.err = null; return ++s.seq; });
+    var sentAt = Math.floor(Date.now() / 1000), sentRange = range;
+    var win = { t1: sentAt, t0: sentAt - RANGE_SECONDS[sentRange], range: sentRange };
     var base = { device_id: deviceId, time_range: range };
     for (var k in args) base[k] = args[k];
     request("tools/call", { name: "query_sql_logger", arguments: base })
       .then(function (res) {
         var fresh = targets.filter(function (s, i) { return series[s.key] === s && s.seq === seqs[i]; });
-        applyResult(fresh, res);
+        applyResult(fresh, res, win);
       }, function (e) {
         targets.forEach(function (s, i) { if (series[s.key] === s && s.seq === seqs[i]) fail(s, e.message); });
       })
@@ -246,7 +269,7 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
 
   function addSeries(name, doLoad) {
     var key = name.toLowerCase();
-    if (series[key]) return;
+    if (series[key] || order.length >= MAX_SERIES) return;
     if (seen.indexOf(key) < 0) seen.push(key);
     series[key] = { key: key, name: name, status: "loading", err: null, data: null, seq: 0 };
     order.push(key);
@@ -281,8 +304,10 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
         range = r;
         renderRanges();
         initialAwaitingHost = false;
-        load(order.map(function (k) { return series[k]; }),
-             { columns: order.map(function (k) { return series[k].name; }) });
+        clearInitialTimer();
+        var keys = order.slice(0, MAX_SERIES);
+        load(keys.map(function (k) { return series[k]; }),
+             { columns: keys.map(function (k) { return series[k].name; }) });
       });
       box.appendChild(b);
     });
@@ -295,15 +320,23 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
       note.hidden = false;
       note.textContent = "Other columns could not be listed: " + columnsErr;
     } else { note.hidden = true; }
+    var full = order.length >= MAX_SERIES;
+    var cap = $("cap");
+    cap.hidden = !full;
+    cap.textContent = full ? "Up to " + MAX_SERIES + " columns at once" : "";
     (columns || []).forEach(function (c) {
       var key = c.name.toLowerCase();
       var on = !!series[key];
-      var b = el("button", { type: "button", class: "chip", "aria-pressed": String(on), title: c.type });
+      var off = full && !on;
+      var attrs = { type: "button", class: "chip", "aria-pressed": String(on), title: c.type };
+      if (off) attrs["aria-disabled"] = "true";
+      var b = el("button", attrs);
       var dot = el("span", { class: "dot" });
       if (on) dot.style.background = color(key);
       b.appendChild(dot);
       b.appendChild(document.createTextNode(c.name));
       b.addEventListener("click", function () {
+        if (!series[key] && order.length >= MAX_SERIES) return;
         if (series[key]) removeSeries(key); else addSeries(c.name, true);
         renderChips(); render();
       });
@@ -337,6 +370,8 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
   }
   function heldValue(s, t) {
     // Value in force at time t: last point at or before it, else `before`, else null.
+    // Nothing is known past the end of the window that was queried.
+    if (t > s.win.t1) return null;
     var best = null;
     numericPoints(s).forEach(function (p) { if (p.t <= t) best = p; });
     if (best) return best.v;
@@ -345,7 +380,7 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
   // Path vertices [t, v] for hold-last-value drawing; nothing is drawn
   // before the first known value.
   function seriesVerts(s, t0, t1) {
-    var pts = numericPoints(s), bool = s.data.type === "bool", bw = BUCKET[range];
+    var pts = numericPoints(s), bool = s.data.type === "bool", bw = BUCKET[s.win.range];
     var straight = !bool && bw ? 2 * bw : -1;
     var v = [], prev = null, i;
     if (s.data.before && s.data.before.v != null) {
@@ -385,8 +420,9 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
       svg.appendChild(t);
       return;
     }
-    // Nominal window, identical for every series.
-    var t1 = Math.floor(Date.now() / 1000), t0 = t1 - RANGE_SECONDS[range];
+    // Axis ends at the newest queried window; each series is drawn only
+    // within the window it was fetched for (never extended to "now").
+    var t1 = Math.max.apply(null, list.map(function (s) { return s.win.t1; })), t0 = t1 - RANGE_SECONDS[range];
     var iw = W - PAD.l - PAD.r, ih = H - PAD.t - PAD.b;
     function X(t) { return PAD.l + (Math.min(Math.max(t, t0), t1) - t0) / (t1 - t0) * iw; }
     var i;
@@ -410,7 +446,7 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
       var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
       var flat = hi === lo;
       s.scale = function (v) { return PAD.t + ih * (flat ? 0.5 : 1 - (v - lo) / (hi - lo)); };
-      var verts = seriesVerts(s, t0, t1), d = "";
+      var verts = seriesVerts(s, s.win.t0, s.win.t1), d = "";
       verts.forEach(function (p, j) {
         d += (j === 0 ? "M" : "L") + X(p[0]).toFixed(1) + " " + s.scale(p[1]).toFixed(1);
       });
@@ -483,7 +519,7 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
       else if (s.status === "error") line = el("span", { class: "bad" }, " error: " + s.err);
       else if (s.status === "empty") line = el("span", { class: "stats" }, " no data in this range");
       else if (s.status === "unchanged") line = el("span", { class: "stats" },
-        " unchanged since " + fmtTime(before.t, true) + ": " + (d.type === "text" ? String(before.v) : fmtVal(s, before.v)));
+        " last logged " + fmtTime(before.t, true) + ": " + (d.type === "text" ? String(before.v) : fmtVal(s, before.v)));
       else if (d.type === "text") line = el("span", { class: "stats" }, " text, current: " + (d.current == null ? "-" : d.current));
       else line = el("span", { class: "stats" },
         " min " + fmtVal(s, d.min) + " / max " + fmtVal(s, d.max) + " / current " + fmtVal(s, d.current) +
@@ -568,7 +604,7 @@ h3 { margin: 12px 0 0; font-size: 12px; font-weight: 600; }
     notify("ui/notifications/initialized", {});
     reportSize();
   }, function (e) {
-    // Timed out after 20s with no host reply: the 5s notice already shows.
+    // Timed out with no host reply: the 5s notice already shows.
     var h = $("host");
     h.hidden = false;
     h.textContent = "This view needs an MCP Apps host (" + e.message + ").";

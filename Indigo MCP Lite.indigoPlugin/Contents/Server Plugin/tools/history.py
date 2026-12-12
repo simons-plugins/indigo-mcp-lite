@@ -43,9 +43,12 @@ def register(handler, *, history_db_provider, plugin_folder=None, **_):
         description=(
             "Query Indigo SQL Logger history for one device and one or "
             "more columns over a time range. Returns time-bucketed points "
-            "plus min/max/current, and `before`: the last value recorded "
-            "before the window ({t, v}, or null), since SQL Logger only "
-            "writes on change. Text columns return the latest string "
+            "plus min/max/current (a value from inside the window, or null), "
+            "and `before`: the last value LOGGED before the window "
+            "({t, v}, or null). SQL Logger only writes on change, so "
+            "`before` may be old and cannot tell \"unchanged\" from "
+            "\"logging stopped\"; for live state use the Indigo "
+            "server's own tools. Text columns return the latest string "
             "value per bucket and null min/max (no arithmetic on text). "
             "To compare columns of the same device, pass several "
             "`columns` in ONE call. "
@@ -206,7 +209,11 @@ def _query_sql_logger_handler(args, history_db_provider):
             "every requested column failed: "
             + "; ".join(f"{e['column']}: {e['error']}" for e in series)
         )
-    return {"device_id": device_id, "time_range": time_range, "series": series}
+    result = {"device_id": device_id, "time_range": time_range, "series": series}
+    failed = [e["column"] for e in series if "error" in e]
+    if failed:
+        result["failed_columns"] = failed
+    return result
 
 
 def _list_columns_handler(args, history_db_provider):
