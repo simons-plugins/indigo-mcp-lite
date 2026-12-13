@@ -86,7 +86,7 @@ def test_every_registered_tool_survives_a_wire_round_trip(mock_indigo):
     # would silently shrink the sweep to the 36 extension tools.
     assert result["slim"] is False
     tool_names = list(handler._tools.keys())
-    assert len(tool_names) == 88, tool_names
+    assert len(tool_names) == 92, tool_names
 
     failures = []
     for name in tool_names:

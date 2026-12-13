@@ -242,6 +242,11 @@ class MCPHandler:
             # Notifications: log at debug only, always no response.
             self.logger.debug(f"MCP notify: {method} | {client_ip}")
             return None
+        elif method == "tools/call" and _is_lite_page_call(params):
+            # Lite-only addition: a saved page's runtime polls through
+            # tools/call and marks each call with params._meta["lite-page"];
+            # those would flood the event log at info.
+            self.logger.debug(f"MCP: {method} | {client_ip}")
         elif method in ("tools/call", "resources/read"):
             self.logger.info(f"MCP: {method} | {client_ip}")
         else:
@@ -509,6 +514,12 @@ def _json_rpc_response(obj: Dict[str, Any], status: int = 200) -> Dict[str, Any]
         {"Content-Type": "application/json; charset=utf-8"},
         json.dumps(obj),
     )
+
+
+def _is_lite_page_call(params):
+    """Lite-only addition: True when ``params._meta["lite-page"]`` is true."""
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    return isinstance(meta, dict) and meta.get("lite-page") is True
 
 
 def _json_rpc_error(

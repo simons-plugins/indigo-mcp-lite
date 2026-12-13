@@ -111,11 +111,15 @@ def _is_lamplighter(n):
 # while manage_tags / tag_objects matched no group at all.
 _TAG_TOOLS = frozenset({"manage_tags", "tag_objects", "list_tagged"})
 
+# Saved-page tools (lite ADR-0005); list_pages / get_page would otherwise
+# match the generic Lookup rule.
+_PAGE_TOOLS = frozenset({"save_page", "list_pages", "get_page", "delete_page"})
+
 
 def _is_lookup(n):
     if (n in _SYSTEM_TOOLS or n in _AUTOMATION_CONTENT_TOOLS
             or n in _AUTO_LIGHTS_TOOLS or _is_lamplighter(n)
-            or n in _TAG_TOOLS):
+            or n in _TAG_TOOLS or n in _PAGE_TOOLS):
         return False
     return n.startswith("list_") or n.startswith("get_")
 
@@ -146,6 +150,7 @@ _GROUPS = (
     ("Auto Lights config", lambda n: n in _AUTO_LIGHTS_TOOLS),
     ("Lamplighter", _is_lamplighter),
     ("Tags", lambda n: n in _TAG_TOOLS),
+    ("Saved pages", lambda n: n in _PAGE_TOOLS),
 )
 
 
