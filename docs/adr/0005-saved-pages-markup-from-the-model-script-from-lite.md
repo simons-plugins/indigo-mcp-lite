@@ -2,7 +2,7 @@
 parent: Decisions
 nav_order: 5
 title: "ADR-0005: Saved pages: the model writes markup and CSS, lite supplies the only script"
-status: "proposed"
+status: "accepted"
 date: 2026-12-12
 decision-makers: solo (Simon)
 consulted: none
