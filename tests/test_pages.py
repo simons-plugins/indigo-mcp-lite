@@ -1050,6 +1050,35 @@ def test_save_refuses_to_replace_an_unreadable_file(ctx):
     assert path.read_bytes() == before
 
 
+def _unparseable_lite_page(ctx, name="kitchen"):
+    """A file carrying lite's marker whose layout parse_document cannot read back."""
+    text = "<html><head>" + pages.MARKER + "</head><body>my hand-made page</body></html>"
+    assert parse_document(text) is None
+    _foreign(ctx, f"lite-{name}.html", text)
+    return ctx.folder / f"lite-{name}.html"
+
+
+def test_save_refuses_to_replace_a_lite_page_whose_layout_cannot_be_read(ctx, monkeypatch):
+    path = _unparseable_lite_page(ctx)
+    before = path.read_bytes()
+    monkeypatch.setattr(PageStore, "_write_atomic",
+                        staticmethod(lambda *_a: (_ for _ in ()).throw(AssertionError("must not write"))))
+    with pytest.raises(ValueError) as exc:
+        save(ctx, html="<p>new</p>")
+    assert str(exc.value) == (
+        "lite-kitchen.html was saved by this plugin but its layout cannot be read back (it may have been "
+        "edited by hand), so it was not replaced. Delete it with delete_page first if you mean to replace "
+        "it, or choose another name. Nothing was written.")
+    assert path.read_bytes() == before
+
+
+def test_unparseable_lite_page_can_be_deleted_then_saved_again(ctx):
+    _unparseable_lite_page(ctx)
+    assert ctx.store.delete({"name": "kitchen"}) == {"name": "kitchen", "deleted": True}
+    assert not (ctx.folder / "lite-kitchen.html").exists()
+    assert save(ctx)["replaced_existing"] is False
+
+
 def test_get_unreadable_is_not_reported_as_missing(ctx):
     save(ctx)
     path = ctx.folder / "lite-kitchen.html"
