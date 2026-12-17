@@ -212,8 +212,10 @@ class _Checker(HTMLParser):
         # typed after a value that already shows it. Only that one text node:
         # a unit inside a following element (``</span><small>%</small>``) is a
         # known limit and is not detected.
-        self._mark_at = {}
-        self._pending = None
+        # Named to stay clear of HTMLParser's own private attributes: newer
+        # Python releases use ``_pending`` themselves.
+        self._value_mark_at = {}
+        self._after_mark = None
 
     # -- helpers --
     def _problem(self, text):
@@ -234,13 +236,13 @@ class _Checker(HTMLParser):
         self._open(tag, attrs, self_closed=True)
 
     def handle_data(self, data):
-        if self._pending is not None:
-            self._pending["after"] = data
-            self._pending = None
+        if self._after_mark is not None:
+            self._after_mark["after"] = data
+            self._after_mark = None
 
     def _open(self, tag, attrs, self_closed):
         self.events += 1
-        self._pending = None
+        self._after_mark = None
         allowed = tag in HTML_ELEMENTS or tag in SVG_ELEMENTS
         if not allowed:
             self._refuse_tag(tag)
@@ -256,13 +258,13 @@ class _Checker(HTMLParser):
             return
         self._stack.append(tag)
         if len(self.marks) > before and self.marks[-1]["kind"] in ("state", "variable"):
-            self._mark_at[len(self._stack) - 1] = self.marks[-1]
+            self._value_mark_at[len(self._stack) - 1] = self.marks[-1]
         if tag == "svg":
             self._svg_depth += 1
 
     def handle_endtag(self, tag):
         self.events += 1
-        self._pending = None
+        self._after_mark = None
         if tag not in HTML_ELEMENTS and tag not in SVG_ELEMENTS:
             self._problem(f"</{tag}> is not allowed")
             return
@@ -274,28 +276,28 @@ class _Checker(HTMLParser):
             self._problem(f"unexpected </{tag}>: close elements in order (expected {expected})")
             return
         self._stack.pop()
-        self._pending = self._mark_at.pop(len(self._stack), None)
+        self._after_mark = self._value_mark_at.pop(len(self._stack), None)
         if tag == "svg":
             self._svg_depth -= 1
 
     def handle_comment(self, data):
         self.events += 1
-        self._pending = None
+        self._after_mark = None
         self._problem("comments are not allowed in the html")
 
     def handle_decl(self, decl):
         self.events += 1
-        self._pending = None
+        self._after_mark = None
         self._problem("doctype/declarations are not allowed (supply only the body fragment)")
 
     def handle_pi(self, data):
         self.events += 1
-        self._pending = None
+        self._after_mark = None
         self._problem("processing instructions are not allowed")
 
     def unknown_decl(self, data):
         self.events += 1
-        self._pending = None
+        self._after_mark = None
         self._problem("CDATA sections and other declarations are not allowed")
 
     def finish(self):
