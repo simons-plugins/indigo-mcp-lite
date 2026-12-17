@@ -169,10 +169,10 @@ Pick this if you want to keep mlamoure's semantic search on Apple Silicon **and*
 For local access without the Reflector, swap the URL host:
 
 ```
-https://jarvis.local:8176/message/com.simons-plugins.indigo-mcp-lite/mcp
+https://your-indigo-server.local:8176/message/com.simons-plugins.indigo-mcp-lite/mcp
 ```
 
-(Replace `jarvis.local` with your Indigo server's hostname; `8176` is IWS's HTTPS port.) Use your local secret as the Bearer token.
+(Replace `your-indigo-server.local` with your Indigo server's hostname; `8176` is IWS's HTTPS port.) Use your local secret as the Bearer token.
 
 ## Important configuration gotchas
 
