@@ -393,6 +393,10 @@ class PageStore:
         if not is_lite_page(text):
             raise ValueError(f"lite-{name}.html exists but is not a page saved by this plugin; choose another "
                              "name. Nothing was written.")
+        if parse_document(text) is None:
+            raise ValueError(f"lite-{name}.html was saved by this plugin but its layout cannot be read back (it "
+                             "may have been edited by hand), so it was not replaced. Delete it with delete_page "
+                             "first if you mean to replace it, or choose another name. Nothing was written.")
         return True
 
     @staticmethod
@@ -800,7 +804,7 @@ _SAVE_DESCRIPTION = (
     "fixed at save time and goes stale, so leave such summaries out or label them with the time they were worked "
     "out. Limits per "
     "page: 24 charts, 300 state+variable marks, 60 buttons. `name` is lowercase letters, digits and dashes (max 40). Saving an existing name "
-    "replaces that page; use get_page first to edit one. Returns the address."
+    "replaces that page (unless its layout cannot be read back: delete_page it first); use get_page first to edit one. Returns the address."
 )
 
 
