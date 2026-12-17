@@ -38,11 +38,12 @@ from page_validator import (DEFAULT_ICON, check_css_argument, check_fragment, ch
 #   name_in_use    the name belongs to a file save_page will not replace
 #   not_found      no saved page of that name
 #   not_a_lite_page  get/delete on a file this plugin did not save
-#   unreadable     a file or folder could not be read, or a lite page's layout
-#                  cannot be read back
-#   storage        the pages folder cannot be located/created/written, or a
-#                  delete failed at the OS level
-#   bad_arguments  unknown, missing or ill-typed arguments
+#   unreadable     a file or folder could not be read or found while listing,
+#                  reading or deleting, or a lite page's layout cannot be read back
+#   storage        on a save, the pages folder cannot be located/created/written;
+#                  or a delete failed at the OS level
+#   bad_arguments  unknown arguments, or a missing or invalid name on get/delete
+#                  (on save_page a missing or invalid field is a page_problems entry)
 # Not classified (plain ValueError): the three faults of the bundled runtime
 # file lite-pages.js (a packaging problem, not about the pages).
 PAGE_ERROR_KINDS = ("page_problems", "name_in_use", "not_found", "not_a_lite_page", "unreadable", "storage",

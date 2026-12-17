@@ -404,6 +404,7 @@ class MCPHandler:
                     "content": [
                         {
                             "type": "text",
+                            # Lite-only addition: the payload may carry a `kind`.
                             "text": json.dumps(_tool_error_payload(exc, tool_name)),
                         }
                     ],
@@ -521,7 +522,7 @@ def _is_lite_page_call(params):
 
 
 def _tool_error_payload(exc, tool_name):
-    """The JSON of a failed tool call. An exception may carry a string ``kind``
+    """Lite-only addition. The JSON of a failed tool call. An exception may carry a string ``kind``
     (a stable, machine-readable category; see ``tools.pages.PageError``); it is
     added to the payload only then, so every other tool's payload is unchanged
     and a non-string ``kind`` is never passed on."""
