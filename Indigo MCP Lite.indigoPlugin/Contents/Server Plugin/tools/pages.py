@@ -31,6 +31,35 @@ import tempfile
 from page_validator import (DEFAULT_ICON, check_css_argument, check_fragment, check_meta,
                             check_name)
 
+# The machine-readable ``kind`` of a page-tool failure, put in the error JSON by
+# ``mcp_handler`` (the message text is unchanged; clients may match on either).
+# This tuple is the one place the set is documented:
+#   page_problems  the content was checked and refused; fix it and call again
+#   name_in_use    the name belongs to a file save_page will not replace
+#   not_found      no saved page of that name
+#   not_a_lite_page  get/delete on a file this plugin did not save
+#   unreadable     a file or folder could not be read, or a lite page's layout
+#                  cannot be read back
+#   storage        the pages folder cannot be located/created/written, or a
+#                  delete failed at the OS level
+#   bad_arguments  unknown, missing or ill-typed arguments
+# Not classified (plain ValueError): the three faults of the bundled runtime
+# file lite-pages.js (a packaging problem, not about the pages).
+PAGE_ERROR_KINDS = ("page_problems", "name_in_use", "not_found", "not_a_lite_page", "unreadable", "storage",
+                    "bad_arguments")
+
+
+class PageError(ValueError):
+    """A ValueError (so the handler reports it as a failed call) that carries a
+    stable ``kind`` from ``PAGE_ERROR_KINDS``."""
+
+    def __init__(self, kind, message):
+        super().__init__(message)
+        if kind not in PAGE_ERROR_KINDS:
+            raise RuntimeError(f"unknown page error kind {kind!r}")
+        self.kind = kind
+
+
 MARKER = '<meta name="generator" content="indigo-mcp-lite saved-page 1">'
 FILE_RE = re.compile(r"lite-([a-z0-9]+(-[a-z0-9]+)*)\.html")
 MAX_PROBLEMS = 25
@@ -101,6 +130,37 @@ def _state_text(states, key, fmt):
     if ui_key in states:
         return _text(states[ui_key])
     return _text(raw)
+
+
+_DIGITS = "0123456789"
+
+
+def _doubled_unit(label, mark, entry):
+    """A problem string when the text typed right after a live value repeats
+    the unit that value already shows ("85%" followed by a typed "%"), else
+    None. Refusal only, nothing is repaired (ADR-0005).
+
+    The unit is what follows the last digit of the shown text, stripped. It is
+    never checked for a number-only mark, a value without a digit or unit, or a
+    mark whose preview failed. Comparison is case-sensitive; a unit ending in a
+    letter must not run on into another letter (W is not Watts). Only the text
+    node immediately after the element counts: a unit inside a following
+    element is a known limit."""
+    shown = entry.get("shows")
+    if mark.get("format") == "number" or not isinstance(shown, str):
+        return None
+    last = max((i for i, ch in enumerate(shown) if ch in _DIGITS), default=-1)
+    if last < 0:
+        return None
+    unit = shown[last + 1:].strip()
+    if not unit:
+        return None
+    following = (mark.get("after") or "").lstrip()
+    if not following.startswith(unit):
+        return None
+    if unit[-1].isalpha() and following[len(unit):len(unit) + 1].isalpha():
+        return None
+    return f'{label} already shows "{shown}"; remove the "{unit}" typed after it'
 
 
 def _variable_text(var, fmt):
@@ -191,7 +251,7 @@ def _raise_problems(problems):
     if more > 0:
         lines.append(f"- ... and {more} more")
     count = len(problems)
-    raise ValueError(f"The page was NOT saved: {count} problem{'s' if count != 1 else ''} to fix "
+    raise PageError("page_problems", f"The page was NOT saved: {count} problem{'s' if count != 1 else ''} to fix "
                      "(nothing is repaired automatically; fix these and call save_page again):\n"
                      + "\n".join(lines))
 
@@ -309,13 +369,13 @@ class PageStore:
         self._runtime_provider = runtime_provider or self._read_bundled_runtime
 
     # -- locations --
-    def pages_dir(self):
+    def pages_dir(self, kind="storage"):
         try:
             base = self._indigo.server.getInstallFolderPath()
         except Exception as exc:  # pylint: disable=broad-except
-            raise ValueError(f"cannot find the Indigo install folder ({type(exc).__name__}: {exc})") from exc
+            raise PageError(kind, f"cannot find the Indigo install folder ({type(exc).__name__}: {exc})") from exc
         if not isinstance(base, str) or not base:
-            raise ValueError("cannot find the Indigo install folder (the server returned no path)")
+            raise PageError(kind, "cannot find the Indigo install folder (the server returned no path)")
         return os.path.join(base, "Web Assets", "static", "pages")
 
     def _read_bundled_runtime(self):
@@ -381,22 +441,23 @@ class PageStore:
 
     def _require_ours_or_absent(self, path, name):
         if os.path.islink(path):
-            raise ValueError(f"lite-{name}.html exists but is not a page saved by this plugin (it is a link); "
-                             "choose another name. Nothing was written.")
+            raise PageError("name_in_use", f"lite-{name}.html exists but is not a page saved by this plugin (it is a "
+                            "link); choose another name. Nothing was written.")
         try:
             text = self._read(path)
         except FileNotFoundError:
             return False
         except (OSError, UnicodeDecodeError) as exc:
-            raise ValueError(f"lite-{name}.html exists but cannot be read ({exc}), so it cannot be shown to be "
-                             "a page saved by this plugin; nothing was written.") from exc
+            raise PageError("unreadable", f"lite-{name}.html exists but cannot be read ({exc}), so it cannot be shown "
+                            "to be a page saved by this plugin; nothing was written.") from exc
         if not is_lite_page(text):
-            raise ValueError(f"lite-{name}.html exists but is not a page saved by this plugin; choose another "
-                             "name. Nothing was written.")
+            raise PageError("name_in_use", f"lite-{name}.html exists but is not a page saved by this plugin; choose "
+                            "another name. Nothing was written.")
         if parse_document(text) is None:
-            raise ValueError(f"lite-{name}.html was saved by this plugin but its layout cannot be read back (it "
-                             "may have been edited by hand), so it was not replaced. Delete it with delete_page "
-                             "first if you mean to replace it, or choose another name. Nothing was written.")
+            raise PageError("name_in_use", f"lite-{name}.html was saved by this plugin but its layout cannot be read "
+                            "back (it may have been edited by hand), so it was not replaced. Delete it with "
+                            "delete_page first if you mean to replace it, or choose another name. Nothing was "
+                            "written.")
         return True
 
     @staticmethod
@@ -445,7 +506,7 @@ class PageStore:
         from the objects already fetched here."""
         problems = []
         variables = {}
-        previewed = set()
+        previewed = {}
         devices = {}
         reported = set()
         columns_cache = {}
@@ -491,8 +552,9 @@ class PageStore:
                     elif var is None:
                         problems.append(f"variable {var_id} does not exist")
                 if var is not None and previews is not None:
-                    self._preview(previews, previewed, f"variable {var_id}", mark.get("format"),
-                                  lambda var=var: _variable_text(var, mark.get("format")))
+                    entry = self._preview(previews, previewed, f"variable {var_id}", mark.get("format"),
+                                          lambda var=var: _variable_text(var, mark.get("format")))
+                    self._add_once(problems, _doubled_unit(f'data-indigo-variable="{var_id}"', mark, entry))
                 continue
             dev = describe(mark["device"])
             if dev is None:
@@ -509,8 +571,11 @@ class PageStore:
                     problems.append(f"device {mark['device']} has no state {mark['state']!r} "
                                     f"(its states: {_id_state_hint(states)})")
                 elif previews is not None:
-                    self._preview(previews, previewed, f"{mark['device']}:{mark['state']}", mark.get("format"),
-                                  lambda states=states: _state_text(states, mark["state"], mark.get("format")))
+                    label = f"{mark['device']}:{mark['state']}"
+                    entry = self._preview(previews, previewed, label, mark.get("format"),
+                                          lambda states=states: _state_text(states, mark["state"],
+                                                                            mark.get("format")))
+                    self._add_once(problems, _doubled_unit(f'data-indigo-state="{label}"', mark, entry))
             elif kind == "action":
                 why = action_refusal(dev, allow_lock_buttons)
                 if why:
@@ -520,13 +585,19 @@ class PageStore:
         return problems
 
     @staticmethod
+    def _add_once(problems, problem):
+        if problem and problem not in problems:
+            problems.append(problem)
+
+    @staticmethod
     def _preview(previews, previewed, label, fmt, compute):
-        """Append one preview entry per distinct (mark, format)."""
+        """Append one preview entry per distinct (mark, format) and return it
+        (the earlier entry when this pair was already previewed)."""
         key = (label, fmt)
         if key in previewed:
-            return
-        previewed.add(key)
+            return previewed[key]
         entry = {"mark": label}
+        previewed[key] = entry
         if fmt:
             entry["format"] = fmt
         try:
@@ -536,6 +607,7 @@ class PageStore:
             # not fail the save, but it must not look like an empty value.
             entry["error"] = f"{type(exc).__name__}: {exc}"[:80]
         previews.append(entry)
+        return entry
 
     def _check_chart(self, mark, columns_cache, history_state):
         dev_id = mark["device"]
@@ -580,7 +652,7 @@ class PageStore:
 
     # -- list / get / delete --
     @staticmethod
-    def _dir_exists(path, what):
+    def _dir_exists(path, what, kind="storage"):
         """True / False for a folder that exists / is absent. Anything else
         (not a folder, or a stat that fails for another reason) is a failed
         call, never "absent"."""
@@ -589,16 +661,16 @@ class PageStore:
         except FileNotFoundError:
             return False
         except OSError as exc:
-            raise ValueError(f"the {what} ({path}) cannot be checked ({exc})") from exc
+            raise PageError(kind, f"the {what} ({path}) cannot be checked ({exc})") from exc
         if not stat.S_ISDIR(info.st_mode):
-            raise ValueError(f"the {what} ({path}) exists but is not a folder")
+            raise PageError(kind, f"the {what} ({path}) exists but is not a folder")
         return True
 
-    def _static_or_raise(self, folder):
+    def _static_or_raise(self, folder, kind="storage"):
         static = os.path.dirname(folder)
-        if not self._dir_exists(static, "Indigo web folder"):
-            raise ValueError(f"the Indigo web folder cannot be found ({static}); is this the right Indigo "
-                             "install, and is the folder readable?")
+        if not self._dir_exists(static, "Indigo web folder", kind):
+            raise PageError(kind, f"the Indigo web folder cannot be found ({static}); is this the right Indigo "
+                            "install, and is the folder readable?")
 
     def _folder_for_write(self):
         """The pages folder, creating ONLY that final folder. A missing
@@ -611,7 +683,7 @@ class PageStore:
             except FileExistsError:
                 pass
             except OSError as exc:
-                raise ValueError(f"the saved-pages folder cannot be created ({exc})") from exc
+                raise PageError("storage", f"the saved-pages folder cannot be created ({exc})") from exc
         return folder
 
     def _folder_for_read(self):
@@ -619,10 +691,10 @@ class PageStore:
         ``Web Assets/static`` exists (nothing saved yet). A missing or
         unreadable ``static``, or a ``pages`` that is not a folder, is a
         failed call."""
-        folder = self.pages_dir()
-        if self._dir_exists(folder, "saved-pages folder"):
+        folder = self.pages_dir("unreadable")
+        if self._dir_exists(folder, "saved-pages folder", "unreadable"):
             return folder
-        self._static_or_raise(folder)
+        self._static_or_raise(folder, "unreadable")
         return None
 
     def list(self, _args):
@@ -632,7 +704,7 @@ class PageStore:
         try:
             entries = sorted(os.listdir(folder))
         except OSError as exc:
-            raise ValueError(f"the saved-pages folder cannot be read ({exc})") from exc
+            raise PageError("unreadable", f"the saved-pages folder cannot be read ({exc})") from exc
         pages, unreadable, not_ours = [], [], []
         for entry in entries:
             match = FILE_RE.fullmatch(entry)
@@ -668,21 +740,23 @@ class PageStore:
     def _load_ours(self, name, verb):
         problem = check_name(name)
         if problem:
-            raise ValueError(problem)
+            raise PageError("bad_arguments", problem)
         folder = self._folder_for_read()
         if folder is None:
-            raise ValueError(f"no saved page named {name!r} (list_pages shows what exists)")
+            raise PageError("not_found", f"no saved page named {name!r} (list_pages shows what exists)")
         path = os.path.join(folder, f"lite-{name}.html")
         if os.path.islink(path):
-            raise ValueError(f"lite-{name}.html is not a page saved by this plugin; it was not {verb}.")
+            raise PageError("not_a_lite_page", f"lite-{name}.html is not a page saved by this plugin; it was "
+                            f"not {verb}.")
         try:
             text = self._read(path)
         except FileNotFoundError:
-            raise ValueError(f"no saved page named {name!r} (list_pages shows what exists)") from None
+            raise PageError("not_found", f"no saved page named {name!r} (list_pages shows what exists)") from None
         except (OSError, UnicodeDecodeError) as exc:
-            raise ValueError(f"lite-{name}.html cannot be read ({exc}); it was not {verb}.") from exc
+            raise PageError("unreadable", f"lite-{name}.html cannot be read ({exc}); it was not {verb}.") from exc
         if not is_lite_page(text):
-            raise ValueError(f"lite-{name}.html is not a page saved by this plugin; it was not {verb}.")
+            raise PageError("not_a_lite_page", f"lite-{name}.html is not a page saved by this plugin; it was "
+                            f"not {verb}.")
         return path, text
 
     def get(self, args):
@@ -690,8 +764,8 @@ class PageStore:
         _, text = self._load_ours(name, "read")
         parsed = parse_document(text)
         if parsed is None:
-            raise ValueError(f"page {name!r} was saved by this plugin but its layout cannot be read back "
-                             "(it may have been edited by hand); delete it and save it again")
+            raise PageError("unreadable", f"page {name!r} was saved by this plugin but its layout cannot be read "
+                            "back (it may have been edited by hand); delete it and save it again")
         return {"name": name, "address": self._address(name), "title": parsed["title"],
                 "description": parsed["description"], "icon": parsed["icon"],
                 "html": parsed["html"], "css": parsed["css"]}
@@ -702,7 +776,7 @@ class PageStore:
         try:
             os.remove(path)
         except OSError as exc:
-            raise ValueError(f"page {name!r} could not be deleted ({exc})") from exc
+            raise PageError("storage", f"page {name!r} could not be deleted ({exc})") from exc
         self._log.info(f"deleted page {name!r}")
         return {"name": name, "deleted": True}
 
@@ -719,7 +793,7 @@ class PageStore:
         try:
             entries = sorted(os.listdir(folder))
         except OSError as exc:
-            raise ValueError(f"the saved-pages folder cannot be read ({exc})") from exc
+            raise PageError("unreadable", f"the saved-pages folder cannot be read ({exc})") from exc
         candidates = [e for e in entries if FILE_RE.fullmatch(e)]
         if not candidates:
             return summary
@@ -804,7 +878,8 @@ _SAVE_DESCRIPTION = (
     "fixed at save time and goes stale, so leave such summaries out or label them with the time they were worked "
     "out. Limits per "
     "page: 24 charts, 300 state+variable marks, 60 buttons. `name` is lowercase letters, digits and dashes (max 40). Saving an existing name "
-    "replaces that page (unless its layout cannot be read back: delete_page it first); use get_page first to edit one. Returns the address."
+    "replaces that page (unless its layout cannot be read back: delete_page it first); use get_page first to edit one. Returns the address. A failed page-tool call's error JSON carries a "
+    "`kind`: page_problems, name_in_use, not_found, not_a_lite_page, unreadable, storage or bad_arguments."
 )
 
 
@@ -820,24 +895,38 @@ def register(handler, *, indigo_module, history_db_provider=None, plugin_folder=
     store = PageStore(indigo_module=indigo_module, history_db_provider=history_db_provider,
                       plugin_folder=plugin_folder, logger=logger, allow_lock_buttons=allow_lock_buttons)
     name_schema = {"type": "string", "description": "lowercase letters, digits, single dashes; max 40"}
-    handler.register_tool(
-        name="save_page",
-        description=_SAVE_DESCRIPTION,
-        input_schema={
-            "type": "object",
-            "required": ["name", "title", "html"],
-            "properties": {
-                "name": name_schema,
-                "title": {"type": "string", "description": "shown in dom.io; max 60 characters"},
-                "html": {"type": "string", "description": "body fragment only; max 200 KB"},
-                "css": {"type": "string", "description": "stylesheet text; max 100 KB"},
-                "description": {"type": "string", "description": "one line for the page list; max 200"},
-                "icon": {"type": "string", "description": f"SF Symbol name, default {DEFAULT_ICON}"},
-            },
-            "additionalProperties": False,
+
+    def strict(schema, method):
+        """The handler for a tool: unknown arguments are a failed call, raised
+        before ``method`` does anything. The accepted names come from the
+        registered schema itself, so the two cannot drift apart."""
+        allowed = sorted(schema["properties"])
+
+        def run(**args):
+            unknown = sorted(set(args) - set(allowed))
+            if unknown:
+                raise PageError("bad_arguments", f"unknown argument(s) {unknown}; valid: {allowed}")
+            return method(args)
+        return run
+
+    save_schema = {
+        "type": "object",
+        "required": ["name", "title", "html"],
+        "properties": {
+            "name": name_schema,
+            "title": {"type": "string", "description": "shown in dom.io; max 60 characters"},
+            "html": {"type": "string", "description": "body fragment only; max 200 KB"},
+            "css": {"type": "string", "description": "stylesheet text; max 100 KB"},
+            "description": {"type": "string", "description": "one line for the page list; max 200"},
+            "icon": {"type": "string", "description": f"SF Symbol name, default {DEFAULT_ICON}"},
         },
-        handler=lambda **args: store.save(args),
-    )
+        "additionalProperties": False,
+    }
+    handler.register_tool(name="save_page", description=_SAVE_DESCRIPTION, input_schema=save_schema,
+                          handler=strict(save_schema, store.save))
+    list_schema = {"type": "object", "properties": {}, "additionalProperties": False}
+    get_schema = {"type": "object", "required": ["name"], "properties": {"name": name_schema},
+                  "additionalProperties": False}
     handler.register_tool(
         name="list_pages",
         description=("List the pages saved by save_page on this Indigo server: name, title, description, "
@@ -845,22 +934,20 @@ def register(handler, *, indigo_module, history_db_provider=None, plugin_folder=
                      "separately); files that cannot be read are named in `unreadable`. Returns an empty "
                      "list when nothing has been saved. Fails if the Indigo web folder (Web Assets/static) "
                      "cannot be found."),
-        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
-        handler=lambda **args: store.list(args),
+        input_schema=list_schema,
+        handler=strict(list_schema, store.list),
     )
     handler.register_tool(
         name="get_page",
         description=("Return a saved page's title, description, icon and the exact `html` and `css` you "
                      "supplied, so you can edit them and call save_page again with the same name."),
-        input_schema={"type": "object", "required": ["name"], "properties": {"name": name_schema},
-                      "additionalProperties": False},
-        handler=lambda **args: store.get(args),
+        input_schema=get_schema,
+        handler=strict(get_schema, store.get),
     )
     handler.register_tool(
         name="delete_page",
         description=("Delete a page saved by save_page. Refuses any file that was not saved by this "
                      "plugin."),
-        input_schema={"type": "object", "required": ["name"], "properties": {"name": name_schema},
-                      "additionalProperties": False},
-        handler=lambda **args: store.delete(args),
+        input_schema=get_schema,
+        handler=strict(get_schema, store.delete),
     )
