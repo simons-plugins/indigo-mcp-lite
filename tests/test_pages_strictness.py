@@ -415,3 +415,68 @@ def test_a_clean_page_still_saves_and_keeps_the_values_note(uctx):
     result = uctx.store.save(good(html=_s("batteryLevel") + " <b>x</b>" + _s("temp")))
     assert result["values_note"] == ("what each live value shows now; where the text already includes a unit, "
                                      "do not add one in the page")
+
+
+# -- self-closed SVG value marks ----------------------------------------------------------------
+
+
+def _svg(inner):
+    return f"<svg>{inner}</svg>"
+
+
+def _sc(key):
+    return f'<text data-indigo-state="30:{key}"/>'
+
+
+def test_self_closed_svg_mark_then_percent_is_refused(uctx, monkeypatch):
+    msg = doubled(uctx, _svg(_sc("batteryLevel") + "%"), monkeypatch)
+    assert 'data-indigo-state="30:batteryLevel" already shows "85%"; remove the "%" typed after it' in msg
+
+
+def test_self_closed_svg_variable_mark_then_percent_is_refused(uctx):
+    msg = doubled(uctx, _svg('<text data-indigo-variable="40"/>%'))
+    assert 'data-indigo-variable="40" already shows "63%"' in msg
+
+
+def test_self_closed_svg_mark_then_a_word_is_fine(uctx):
+    uctx.store.save(good(html=_svg(_sc("batteryLevel") + " percent")))
+
+
+def test_self_closed_svg_mark_then_another_element_then_percent_is_fine(uctx):
+    uctx.store.save(good(html=_svg(_sc("batteryLevel") + "<tspan>x</tspan>%")))
+
+
+def test_explicitly_closed_svg_mark_then_percent_is_still_refused(uctx):
+    msg = doubled(uctx, _svg('<text data-indigo-state="30:batteryLevel"></text>%'))
+    assert "already shows" in msg
+
+
+# -- private names must not clash with HTMLParser ----------------------------------------------
+
+# Hooks the checker overrides on purpose (the only names allowed to exist on both).
+_OVERRIDDEN_HOOKS = {
+    "handle_starttag", "handle_startendtag", "handle_endtag", "handle_data", "handle_comment",
+    "handle_decl", "handle_pi", "unknown_decl",
+}
+
+
+def test_checker_own_names_cannot_clash_with_htmlparser():
+    from html.parser import HTMLParser
+
+    import page_validator
+
+    cls = page_validator._Checker
+    base_names = set(dir(HTMLParser())) | set(vars(HTMLParser()))
+    # Names the checker adds: its class body, plus instance attributes set in __init__.
+    own_class = {n for n in vars(cls) if not (n.startswith("__") and n.endswith("__"))}
+    own_instance = set(vars(cls())) - set(vars(HTMLParser()))
+    clashes = {n for n in own_class | own_instance if n in base_names} - _OVERRIDDEN_HOOKS
+    assert not clashes, f"clash with HTMLParser: {sorted(clashes)}"
+    # Every private instance attribute or method must carry the distinctive prefix.
+    private_methods = {n for n in own_class if n.startswith("_") and callable(vars(cls)[n])}
+    plain = {n for n in own_instance | private_methods if n.startswith("_") and not n.startswith("_lite_")}
+    assert not plain, f"private names without the _lite_ prefix: {sorted(plain)}"
+    # Overriding a hook must be deliberate: every override is in the list above.
+    overrides = {n for n in vars(cls) if n in set(dir(HTMLParser))
+                 and not (n.startswith("__") and n.endswith("__"))}
+    assert overrides == _OVERRIDDEN_HOOKS & overrides, sorted(overrides - _OVERRIDDEN_HOOKS)

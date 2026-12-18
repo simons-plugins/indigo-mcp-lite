@@ -205,243 +205,248 @@ class _Checker(HTMLParser):
         self.marks = []
         self.events = 0
         self.attr_lt = False
-        self._stack = []
-        self._svg_depth = 0
+        self._lite_stack = []
+        self._lite_svg_depth = 0
         # The text node right after a value mark's element is recorded on the
         # mark as ``after`` (raw, not stripped), so the caller can tell a unit
         # typed after a value that already shows it. Only that one text node:
         # a unit inside a following element (``</span><small>%</small>``) is a
         # known limit and is not detected.
-        # Named to stay clear of HTMLParser's own private attributes: newer
-        # Python releases use ``_pending`` themselves.
-        self._value_mark_at = {}
-        self._after_mark = None
+        # Every private name here carries the ``_lite_`` prefix to stay clear
+        # of HTMLParser's own private names: newer Python releases added
+        # ``_pending`` themselves, and a future one may add another.
+        self._lite_value_mark_at = {}
+        self._lite_after_mark = None
 
     # -- helpers --
-    def _problem(self, text):
+    def _lite_problem(self, text):
         self.problems.append(text)
 
-    def _refuse_tag(self, tag):
+    def _lite_refuse_tag(self, tag):
         why = NAMED_REFUSALS.get(tag)
         if why:
-            self._problem(f"<{tag}> is not allowed: {why}")
+            self._lite_problem(f"<{tag}> is not allowed: {why}")
         else:
-            self._problem(f"<{tag}> is not an allowed element")
+            self._lite_problem(f"<{tag}> is not an allowed element")
 
     # -- events --
     def handle_starttag(self, tag, attrs):
-        self._open(tag, attrs, self_closed=False)
+        self._lite_open(tag, attrs, self_closed=False)
 
     def handle_startendtag(self, tag, attrs):
-        self._open(tag, attrs, self_closed=True)
+        self._lite_open(tag, attrs, self_closed=True)
 
     def handle_data(self, data):
-        if self._after_mark is not None:
-            self._after_mark["after"] = data
-            self._after_mark = None
+        if self._lite_after_mark is not None:
+            self._lite_after_mark["after"] = data
+            self._lite_after_mark = None
 
-    def _open(self, tag, attrs, self_closed):
+    def _lite_open(self, tag, attrs, self_closed):
         self.events += 1
-        self._after_mark = None
+        self._lite_after_mark = None
         allowed = tag in HTML_ELEMENTS or tag in SVG_ELEMENTS
         if not allowed:
-            self._refuse_tag(tag)
-        elif tag in SVG_ONLY and self._svg_depth == 0:
-            self._problem(f"<{tag}> is only allowed inside an <svg>")
+            self._lite_refuse_tag(tag)
+        elif tag in SVG_ONLY and self._lite_svg_depth == 0:
+            self._lite_problem(f"<{tag}> is only allowed inside an <svg>")
         before = len(self.marks)
-        self._check_attrs(tag, attrs)
+        self._lite_check_attrs(tag, attrs)
         if not allowed:
             return
         if tag in VOID_ELEMENTS:
             return
-        if self_closed and self._svg_depth > 0 and tag in SVG_ELEMENTS:
+        if self_closed and self._lite_svg_depth > 0 and tag in SVG_ELEMENTS:
+            # Self-closed SVG elements are never pushed (no end tag follows),
+            # but a value mark on one still owns the text right after it.
+            if len(self.marks) > before and self.marks[-1]["kind"] in ("state", "variable"):
+                self._lite_after_mark = self.marks[-1]
             return
-        self._stack.append(tag)
+        self._lite_stack.append(tag)
         if len(self.marks) > before and self.marks[-1]["kind"] in ("state", "variable"):
-            self._value_mark_at[len(self._stack) - 1] = self.marks[-1]
+            self._lite_value_mark_at[len(self._lite_stack) - 1] = self.marks[-1]
         if tag == "svg":
-            self._svg_depth += 1
+            self._lite_svg_depth += 1
 
     def handle_endtag(self, tag):
         self.events += 1
-        self._after_mark = None
+        self._lite_after_mark = None
         if tag not in HTML_ELEMENTS and tag not in SVG_ELEMENTS:
-            self._problem(f"</{tag}> is not allowed")
+            self._lite_problem(f"</{tag}> is not allowed")
             return
         if tag in VOID_ELEMENTS:
-            self._problem(f"</{tag}> is not valid: <{tag}> has no closing tag")
+            self._lite_problem(f"</{tag}> is not valid: <{tag}> has no closing tag")
             return
-        if not self._stack or self._stack[-1] != tag:
-            expected = f"</{self._stack[-1]}>" if self._stack else "nothing"
-            self._problem(f"unexpected </{tag}>: close elements in order (expected {expected})")
+        if not self._lite_stack or self._lite_stack[-1] != tag:
+            expected = f"</{self._lite_stack[-1]}>" if self._lite_stack else "nothing"
+            self._lite_problem(f"unexpected </{tag}>: close elements in order (expected {expected})")
             return
-        self._stack.pop()
-        self._after_mark = self._value_mark_at.pop(len(self._stack), None)
+        self._lite_stack.pop()
+        self._lite_after_mark = self._lite_value_mark_at.pop(len(self._lite_stack), None)
         if tag == "svg":
-            self._svg_depth -= 1
+            self._lite_svg_depth -= 1
 
     def handle_comment(self, data):
         self.events += 1
-        self._after_mark = None
-        self._problem("comments are not allowed in the html")
+        self._lite_after_mark = None
+        self._lite_problem("comments are not allowed in the html")
 
     def handle_decl(self, decl):
         self.events += 1
-        self._after_mark = None
-        self._problem("doctype/declarations are not allowed (supply only the body fragment)")
+        self._lite_after_mark = None
+        self._lite_problem("doctype/declarations are not allowed (supply only the body fragment)")
 
     def handle_pi(self, data):
         self.events += 1
-        self._after_mark = None
-        self._problem("processing instructions are not allowed")
+        self._lite_after_mark = None
+        self._lite_problem("processing instructions are not allowed")
 
     def unknown_decl(self, data):
         self.events += 1
-        self._after_mark = None
-        self._problem("CDATA sections and other declarations are not allowed")
+        self._lite_after_mark = None
+        self._lite_problem("CDATA sections and other declarations are not allowed")
 
     def finish(self):
-        for tag in reversed(self._stack):
-            self._problem(f"<{tag}> is never closed (close every element, including <li> and <p>)")
+        for tag in reversed(self._lite_stack):
+            self._lite_problem(f"<{tag}> is never closed (close every element, including <li> and <p>)")
 
     # -- attributes --
-    def _check_attrs(self, tag, attrs):
+    def _lite_check_attrs(self, tag, attrs):
         seen = set()
         values = {}
         for raw_name, raw_value in attrs:
             name = raw_name
             value = raw_value if raw_value is not None else ""
             if not _ATTR_NAME_RE.fullmatch(name):
-                self._problem(f"<{tag}>: attribute name {name[:40]!r} is not valid")
+                self._lite_problem(f"<{tag}>: attribute name {name[:40]!r} is not valid")
                 continue
             if name in seen:
-                self._problem(f"<{tag}>: attribute {name!r} appears more than once")
+                self._lite_problem(f"<{tag}>: attribute {name!r} appears more than once")
                 continue
             seen.add(name)
             values[name] = value
             if "<" in value:
                 self.attr_lt = True
-                self._problem(f"<{tag} {name}>: '<' is not allowed in an attribute value")
-            self._check_attr(tag, name, value)
-        self._collect_mark(tag, values)
+                self._lite_problem(f"<{tag} {name}>: '<' is not allowed in an attribute value")
+            self._lite_check_attr(tag, name, value)
+        self._lite_collect_mark(tag, values)
 
-    def _check_attr(self, tag, name, value):
+    def _lite_check_attr(self, tag, name, value):
         where = f"<{tag} {name}>"
         if name.startswith("on"):
-            self._problem(f"{where}: event handler attributes are never allowed")
+            self._lite_problem(f"{where}: event handler attributes are never allowed")
             return
         norm = _normalise(value)
         for scheme in _BAD_SCHEMES:
             if scheme in norm:
-                self._problem(f"{where}: value contains {scheme!r}, which is not allowed in any attribute")
+                self._lite_problem(f"{where}: value contains {scheme!r}, which is not allowed in any attribute")
                 break
         if name == "target":
-            self._problem(f"{where}: target is not allowed")
+            self._lite_problem(f"{where}: target is not allowed")
         elif name == "style":
             self.problems.extend(check_css(value, f"<{tag} style>"))
         elif name == "href":
             if tag != "a":
-                self._problem(f"{where}: href is only allowed on <a>")
+                self._lite_problem(f"{where}: href is only allowed on <a>")
             elif not _HREF_OK_RE.fullmatch(value):
-                self._problem(f"{where}: href must be a path to another page in the pages folder "
+                self._lite_problem(f"{where}: href must be a path to another page in the pages folder "
                               f"(like /static/pages/lite-other.html) or a #fragment; got {value[:60]!r}")
         elif name == "xmlns":
             if value != SVG_NS:
-                self._problem(f"{where}: xmlns is only allowed with the value {SVG_NS}")
+                self._lite_problem(f"{where}: xmlns is only allowed with the value {SVG_NS}")
         elif name.startswith("aria-"):
             pass
         elif name.startswith("data-indigo-"):
             if name not in KNOWN_MARKS and name != FORMAT_ATTR:
-                self._problem(f"{where}: unknown mark; the marks are {', '.join(KNOWN_MARKS)}")
+                self._lite_problem(f"{where}: unknown mark; the marks are {', '.join(KNOWN_MARKS)}")
         elif name.startswith("data-"):
             if name in SUPPORT_ATTRS:
                 pass  # validated together with the mark that uses it
         elif name in ELEMENT_ATTRS:
             if tag not in ELEMENT_ATTRS[name]:
-                self._problem(f"{where}: {name} is only allowed on <{'>, <'.join(sorted(ELEMENT_ATTRS[name]))}>")
+                self._lite_problem(f"{where}: {name} is only allowed on <{'>, <'.join(sorted(ELEMENT_ATTRS[name]))}>")
         elif name not in GLOBAL_ATTRS:
-            self._problem(f"{where}: attribute {name!r} is not allowed")
+            self._lite_problem(f"{where}: attribute {name!r} is not allowed")
 
     # -- marks --
-    def _collect_mark(self, tag, values):
+    def _lite_collect_mark(self, tag, values):
         present = [m for m in KNOWN_MARKS if m in values]
         fmt = values.get(FORMAT_ATTR)
         if fmt is not None:
             if fmt not in FORMATS:
-                self._problem(f"<{tag} {FORMAT_ATTR}>: the only value is \"number\"; got {fmt[:20]!r}")
+                self._lite_problem(f"<{tag} {FORMAT_ATTR}>: the only value is \"number\"; got {fmt[:20]!r}")
             if not any(m in present for m in ("data-indigo-state", "data-indigo-variable")):
-                self._problem(f"<{tag} {FORMAT_ATTR}>: only works on an element that also has "
+                self._lite_problem(f"<{tag} {FORMAT_ATTR}>: only works on an element that also has "
                               "data-indigo-state or data-indigo-variable")
         fmt = "number" if fmt == "number" else None
         support = [a for a in SUPPORT_ATTRS if a in values]
         if not present:
             if support:
-                self._problem(f"<{tag}>: {', '.join(support)} only work with data-indigo-chart or "
+                self._lite_problem(f"<{tag}>: {', '.join(support)} only work with data-indigo-chart or "
                               "data-indigo-action")
             return
         if len(present) > 1:
-            self._problem(f"<{tag}>: use only one data-indigo mark per element (found {', '.join(present)})")
+            self._lite_problem(f"<{tag}>: use only one data-indigo mark per element (found {', '.join(present)})")
             return
         mark = present[0]
         where = f"<{tag} {mark}>"
         if mark in ("data-indigo-state", "data-indigo-variable"):
             if support:
-                self._problem(f"{where}: {', '.join(support)} do not apply to this mark")
+                self._lite_problem(f"{where}: {', '.join(support)} do not apply to this mark")
         if mark == "data-indigo-state":
             device_id, _, state = values[mark].partition(":")
             if not _valid_id(device_id) or not state.strip():
-                self._problem(f"{where}: value must be '<device id>:<state key>' like '1234:onOffState'; "
+                self._lite_problem(f"{where}: value must be '<device id>:<state key>' like '1234:onOffState'; "
                               f"got {values[mark][:60]!r}")
                 return
             self.marks.append({"kind": "state", "tag": tag, "device": int(device_id), "state": state, "format": fmt,
                                "after": ""})
         elif mark == "data-indigo-variable":
             if not _valid_id(values[mark]):
-                self._problem(f"{where}: value must be a variable id (an integer); got {values[mark][:60]!r}")
+                self._lite_problem(f"{where}: value must be a variable id (an integer); got {values[mark][:60]!r}")
                 return
             self.marks.append({"kind": "variable", "tag": tag, "variable": int(values[mark]), "format": fmt,
                                "after": ""})
         elif mark == "data-indigo-chart":
-            self._collect_chart(tag, values, where)
+            self._lite_collect_chart(tag, values, where)
         else:
-            self._collect_action(tag, values, where)
+            self._lite_collect_action(tag, values, where)
 
-    def _collect_chart(self, tag, values, where):
+    def _lite_collect_chart(self, tag, values, where):
         if values["data-indigo-chart"] != "":
-            self._problem(f"{where}: takes no value; write data-indigo-chart on its own")
+            self._lite_problem(f"{where}: takes no value; write data-indigo-chart on its own")
         if not _valid_id(values.get("data-device", "")):
-            self._problem(f"{where}: needs data-device=\"<device id>\" (an integer)")
+            self._lite_problem(f"{where}: needs data-device=\"<device id>\" (an integer)")
             return
         columns_raw = values.get("data-columns", "")
         columns = [c.strip() for c in columns_raw.split(",")]
         if not columns_raw or any(not c for c in columns):
-            self._problem(f"{where}: needs data-columns=\"col1,col2\" (1 to {MAX_COLUMNS} SQL Logger columns)")
+            self._lite_problem(f"{where}: needs data-columns=\"col1,col2\" (1 to {MAX_COLUMNS} SQL Logger columns)")
             return
         if len(columns) > MAX_COLUMNS:
-            self._problem(f"{where}: data-columns has {len(columns)} columns; at most {MAX_COLUMNS}")
+            self._lite_problem(f"{where}: data-columns has {len(columns)} columns; at most {MAX_COLUMNS}")
             return
         if len({c.lower() for c in columns}) != len(columns):
-            self._problem(f"{where}: data-columns repeats a column")
+            self._lite_problem(f"{where}: data-columns repeats a column")
             return
         rng = values.get("data-range", "24h")
         if rng not in RANGES:
-            self._problem(f"{where}: data-range must be one of {', '.join(RANGES)}; got {rng[:20]!r}")
+            self._lite_problem(f"{where}: data-range must be one of {', '.join(RANGES)}; got {rng[:20]!r}")
             return
         self.marks.append({"kind": "chart", "tag": tag, "device": int(values["data-device"]),
                            "columns": columns, "range": rng})
 
-    def _collect_action(self, tag, values, where):
+    def _lite_collect_action(self, tag, values, where):
         if tag != "button":
-            self._problem(f"{where}: data-indigo-action is only allowed on a <button>")
+            self._lite_problem(f"{where}: data-indigo-action is only allowed on a <button>")
         if values["data-indigo-action"] not in ACTIONS:
-            self._problem(f"{where}: value must be one of {', '.join(ACTIONS)}; "
+            self._lite_problem(f"{where}: value must be one of {', '.join(ACTIONS)}; "
                           f"got {values['data-indigo-action'][:20]!r}")
             return
         extra = [a for a in ("data-columns", "data-range") if a in values]
         if extra:
-            self._problem(f"{where}: {', '.join(extra)} only work with data-indigo-chart")
+            self._lite_problem(f"{where}: {', '.join(extra)} only work with data-indigo-chart")
         if not _valid_id(values.get("data-device", "")):
-            self._problem(f"{where}: needs data-device=\"<device id>\" (an integer)")
+            self._lite_problem(f"{where}: needs data-device=\"<device id>\" (an integer)")
             return
         if tag == "button":
             self.marks.append({"kind": "action", "tag": tag, "device": int(values["data-device"]),
