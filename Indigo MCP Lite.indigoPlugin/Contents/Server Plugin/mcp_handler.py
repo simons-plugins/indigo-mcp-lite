@@ -404,9 +404,8 @@ class MCPHandler:
                     "content": [
                         {
                             "type": "text",
-                            "text": json.dumps(
-                                {"error": str(exc), "tool": tool_name, "success": False}
-                            ),
+                            # Lite-only addition: the payload may carry a `kind`.
+                            "text": json.dumps(_tool_error_payload(exc, tool_name)),
                         }
                     ],
                     "isError": True,
@@ -520,6 +519,18 @@ def _is_lite_page_call(params):
     """Lite-only addition: True when ``params._meta["lite-page"]`` is true."""
     meta = params.get("_meta") if isinstance(params, dict) else None
     return isinstance(meta, dict) and meta.get("lite-page") is True
+
+
+def _tool_error_payload(exc, tool_name):
+    """Lite-only addition. The JSON of a failed tool call. An exception may carry a string ``kind``
+    (a stable, machine-readable category; see ``tools.pages.PageError``); it is
+    added to the payload only then, so every other tool's payload is unchanged
+    and a non-string ``kind`` is never passed on."""
+    payload = {"error": str(exc), "tool": tool_name, "success": False}
+    kind = getattr(exc, "kind", None)
+    if isinstance(kind, str):
+        payload["kind"] = kind
+    return payload
 
 
 def _json_rpc_error(

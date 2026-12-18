@@ -207,6 +207,15 @@ class _Checker(HTMLParser):
         self.attr_lt = False
         self._stack = []
         self._svg_depth = 0
+        # The text node right after a value mark's element is recorded on the
+        # mark as ``after`` (raw, not stripped), so the caller can tell a unit
+        # typed after a value that already shows it. Only that one text node:
+        # a unit inside a following element (``</span><small>%</small>``) is a
+        # known limit and is not detected.
+        # Named to stay clear of HTMLParser's own private attributes: newer
+        # Python releases use ``_pending`` themselves.
+        self._value_mark_at = {}
+        self._after_mark = None
 
     # -- helpers --
     def _problem(self, text):
@@ -226,13 +235,20 @@ class _Checker(HTMLParser):
     def handle_startendtag(self, tag, attrs):
         self._open(tag, attrs, self_closed=True)
 
+    def handle_data(self, data):
+        if self._after_mark is not None:
+            self._after_mark["after"] = data
+            self._after_mark = None
+
     def _open(self, tag, attrs, self_closed):
         self.events += 1
+        self._after_mark = None
         allowed = tag in HTML_ELEMENTS or tag in SVG_ELEMENTS
         if not allowed:
             self._refuse_tag(tag)
         elif tag in SVG_ONLY and self._svg_depth == 0:
             self._problem(f"<{tag}> is only allowed inside an <svg>")
+        before = len(self.marks)
         self._check_attrs(tag, attrs)
         if not allowed:
             return
@@ -241,11 +257,14 @@ class _Checker(HTMLParser):
         if self_closed and self._svg_depth > 0 and tag in SVG_ELEMENTS:
             return
         self._stack.append(tag)
+        if len(self.marks) > before and self.marks[-1]["kind"] in ("state", "variable"):
+            self._value_mark_at[len(self._stack) - 1] = self.marks[-1]
         if tag == "svg":
             self._svg_depth += 1
 
     def handle_endtag(self, tag):
         self.events += 1
+        self._after_mark = None
         if tag not in HTML_ELEMENTS and tag not in SVG_ELEMENTS:
             self._problem(f"</{tag}> is not allowed")
             return
@@ -257,23 +276,28 @@ class _Checker(HTMLParser):
             self._problem(f"unexpected </{tag}>: close elements in order (expected {expected})")
             return
         self._stack.pop()
+        self._after_mark = self._value_mark_at.pop(len(self._stack), None)
         if tag == "svg":
             self._svg_depth -= 1
 
     def handle_comment(self, data):
         self.events += 1
+        self._after_mark = None
         self._problem("comments are not allowed in the html")
 
     def handle_decl(self, decl):
         self.events += 1
+        self._after_mark = None
         self._problem("doctype/declarations are not allowed (supply only the body fragment)")
 
     def handle_pi(self, data):
         self.events += 1
+        self._after_mark = None
         self._problem("processing instructions are not allowed")
 
     def unknown_decl(self, data):
         self.events += 1
+        self._after_mark = None
         self._problem("CDATA sections and other declarations are not allowed")
 
     def finish(self):
@@ -369,12 +393,14 @@ class _Checker(HTMLParser):
                 self._problem(f"{where}: value must be '<device id>:<state key>' like '1234:onOffState'; "
                               f"got {values[mark][:60]!r}")
                 return
-            self.marks.append({"kind": "state", "tag": tag, "device": int(device_id), "state": state, "format": fmt})
+            self.marks.append({"kind": "state", "tag": tag, "device": int(device_id), "state": state, "format": fmt,
+                               "after": ""})
         elif mark == "data-indigo-variable":
             if not _valid_id(values[mark]):
                 self._problem(f"{where}: value must be a variable id (an integer); got {values[mark][:60]!r}")
                 return
-            self.marks.append({"kind": "variable", "tag": tag, "variable": int(values[mark]), "format": fmt})
+            self.marks.append({"kind": "variable", "tag": tag, "variable": int(values[mark]), "format": fmt,
+                               "after": ""})
         elif mark == "data-indigo-chart":
             self._collect_chart(tag, values, where)
         else:
