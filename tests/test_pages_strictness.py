@@ -461,15 +461,27 @@ _OVERRIDDEN_HOOKS = {
 
 
 def test_checker_own_names_cannot_clash_with_htmlparser():
+    import ast
+    import inspect
+    import textwrap
     from html.parser import HTMLParser
 
     import page_validator
 
     cls = page_validator._Checker
     base_names = set(dir(HTMLParser())) | set(vars(HTMLParser()))
-    # Names the checker adds: its class body, plus instance attributes set in __init__.
+    # Names the checker adds: its class body, plus every attribute it assigns on
+    # self. Those are read from its source, not by subtracting the parser's own
+    # instance attributes: a subtraction removes exactly the names both set,
+    # which is the clash this test exists to catch.
     own_class = {n for n in vars(cls) if not (n.startswith("__") and n.endswith("__"))}
-    own_instance = set(vars(cls())) - set(vars(HTMLParser()))
+    tree = ast.parse(textwrap.dedent(inspect.getsource(cls)))
+    own_instance = {
+        n.attr for n in ast.walk(tree)
+        if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store)
+        and isinstance(n.value, ast.Name) and n.value.id == "self"
+    }
+    assert own_instance, "found no attribute assignments in the checker's source"
     clashes = {n for n in own_class | own_instance if n in base_names} - _OVERRIDDEN_HOOKS
     assert not clashes, f"clash with HTMLParser: {sorted(clashes)}"
     # Every private instance attribute or method must carry the distinctive prefix.
