@@ -1767,7 +1767,8 @@ def test_save_page_description_carries_the_unit_and_fixed_text_guidance():
             captured[name] = description
     pages.register(H(), indigo_module=SimpleNamespace())
     text = captured["save_page"]
-    for phrase in ("already includes its unit", "do not write a unit", "`values` list", 'data-indigo-format="number"',
+    for phrase in ("already includes its unit", "do not write a unit", "is refused", "`values` list",
+                   'data-indigo-format="number"',
                    '"on"/"off"', "data-indigo-value", "Only marked elements are live", "goes stale",
                    "label them with the time"):
         assert phrase in text, phrase
