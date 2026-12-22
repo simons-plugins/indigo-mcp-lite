@@ -15,22 +15,25 @@ Ask Claude things like:
 - "Show me errors in the event log from the last hour"
 - "Run the goodnight scene"
 
-Before Indigo 2026.1, lite exposes 93 MCP tools (the three tag tools among them register but need Indigo 2026.1 to do anything) — full read access to devices/variables/action groups/triggers/schedules, automation contents (decoded action steps, condition trees, and embedded scripts read from the Indigo database file), write control of dimmers/relays/thermostats/variables/action groups, system introspection (event log, plugin status), and a single FTS5-backed `find_devices` search. Device details are enriched with capability flags from a vendored snapshot of the [community device catalog](https://github.com/simons-plugins/indigo-device-catalog) (regenerated per release — no network at runtime), the colour/white control tools use the same data for friendly refusals on unsupported devices, and `list_uncataloged_devices` reports the catalog gaps.
+Before Indigo 2026.1, lite exposes 94 MCP tools (the three tag tools among them register but need Indigo 2026.1 to do anything) — full read access to devices/variables/action groups/triggers/schedules, automation contents (decoded action steps, condition trees, and embedded scripts read from the Indigo database file), write control of dimmers/relays/thermostats/variables/action groups, system introspection (event log, plugin status), and a single FTS5-backed `find_devices` search. Device details are enriched with capability flags from a vendored snapshot of the [community device catalog](https://github.com/simons-plugins/indigo-device-catalog) (regenerated per release — no network at runtime), the colour/white control tools use the same data for friendly refusals on unsupported devices, and `list_uncataloged_devices` reports the catalog gaps.
 
 ### Indigo 2026.1 and later
 
-Indigo 2026.1 ships its own MCP server at `/v3/api/mcp`, which covers lookup and control. On a 2026.1+ server lite registers only its **40 extension tools**, the things the built-in server does not do: automation contents (`get_automation_contents`, `find_automation_references`, `list_automation_scripts`), SQL Logger history, cross-plugin actions (`list_plugin_actions` / `plugin_execute_action`), Lamplighter and Auto Lights configuration, Z-Wave detail, enable/disable and variable delete/move, tag management (`manage_tags`, `tag_objects`, `list_tagged`), saved dashboard pages (`save_page`, `list_pages`, `get_page`, `delete_page`; [ADR-0005](docs/adr/0005-saved-pages-markup-from-the-model-script-from-lite.md)), and diagnostics (`device_ping`, `device_beep`, `device_status_request`, `device_reset_energy_accum`, `get_dependencies`, `get_device_group`, `list_uncataloged_devices`). It also skips building the `find_devices` search index. Tools marked † in the [Tools](#tools) table are the 53 it leaves to the built-in server. Before Indigo 2026.1 nothing changes: all 93 tools register.
+Indigo 2026.1 ships its own MCP server at `/v3/api/mcp`, which covers lookup and control. On a 2026.1+ server lite registers only its **41 extension tools**, the things the built-in server does not do: automation contents (`get_automation_contents`, `find_automation_references`, `list_automation_scripts`), SQL Logger history, cross-plugin actions (`list_plugin_actions` / `plugin_execute_action`), Lamplighter and Auto Lights configuration, Z-Wave detail, enable/disable and variable delete/move, tag management (`manage_tags`, `tag_objects`, `list_tagged`), saved dashboard pages (`save_page`, `list_pages`, `get_page`, `delete_page`; [ADR-0005](docs/adr/0005-saved-pages-markup-from-the-model-script-from-lite.md)), and diagnostics (`device_ping`, `device_beep`, `device_status_request`, `device_reset_energy_accum`, `get_dependencies`, `get_device_group`, `list_uncataloged_devices`). It also skips building the `find_devices` search index. Tools marked † in the [Tools](#tools) table are the 53 it leaves to the built-in server. Before Indigo 2026.1 nothing changes: all 94 tools register.
 
 Two things have no built-in equivalent and are lost on 2026.1+: `device_set_white_levels`'s second white channel (`white2`, for two-white-level strips) and multi-key `get_devices_by_state` (the built-in takes one key plus an operator). Locking and unlocking on the built-in server is expected to be `turn_on`/`turn_off` on a lock-subtype device, behind a confirm token; that is not yet verified on real lock hardware. If it does not work for your locks, the **Legacy tools** preference restores `device_lock`/`device_unlock`.
 
-The built-in server sees only objects with Remote Display turned on (on the object and its folder). If you need lite's view of unpublished objects, or one of the two capabilities above, turn on the **Legacy tools** plugin preference (Plugins → Indigo MCP Lite → Configure…) and restart the plugin: lite then registers all 93 tools again, as it does before Indigo 2026.1.
+The built-in server sees only objects with Remote Display turned on (on the object and its folder). If you need lite's view of unpublished objects, or one of the two capabilities above, turn on the **Legacy tools** plugin preference (Plugins → Indigo MCP Lite → Configure…) and restart the plugin: lite then registers all 94 tools again, as it does before Indigo 2026.1.
 
 ## History chart (MCP Apps)
 
-`query_sql_logger` advertises an interactive history chart (time-range picker, overlaid columns,
+`show_history_chart` advertises an interactive history chart (time-range picker, overlaid columns,
 hover values; several columns of one device can be requested in one call via `columns`) using the MCP Apps extension (`ui://indigo-mcp-lite/history`). Hosts that support
 MCP Apps, such as Claude Desktop and claude.ai, render it in a sandboxed iframe under the tool
-result. Other clients ignore the extra `_meta` and read the same JSON result. Design and rules:
+result. The model is told to call it only when the person asks to see a chart. `query_sql_logger`
+takes the same arguments and returns the same data but draws nothing, so reading history never
+produces a chart. Other clients ignore the extra `_meta` and read the same JSON result. Design and rules:
+[ADR-0006](docs/adr/0006-history-chart-is-its-own-tool.md), which supersedes
 [ADR-0004](docs/adr/0004-mcp-apps-views-on-lite-tools.md).
 
 ## Server requirements
@@ -205,7 +208,7 @@ If `mcp-remote` isn't yet cached locally, `npx -y mcp-remote ...` has to fetch t
 ## Tools
 
 <!-- BEGIN TOOL TABLE -->
-<!-- AUTO-GENERATED by scripts/generate_tool_doc.py — 93 tools, 53 marked † -->
+<!-- AUTO-GENERATED by scripts/generate_tool_doc.py — 94 tools, 53 marked † -->
 
 † Not registered on Indigo 2026.1+ (the server's own MCP at `/v3/api/mcp` provides it) unless the **Legacy tools** preference is on.
 
@@ -288,12 +291,13 @@ If `mcp-remote` isn't yet cached locally, `npx -y mcp-remote ...` has to fetch t
 | `variable_move_to_folder` | Move a variable into a folder (see list_variable_folders). |
 | `variable_update` † | Update an existing Indigo variable's value. Empty value clears the variable. |
 
-### History tools (2)
+### History tools (3)
 
 | Tool | Description |
 |------|-------------|
 | `list_sql_logger_columns` | List the SQL Logger history columns (name + type) recorded for one device — the valid `column` values for query_sql_logger. Errors if the device has no history table. |
-| `query_sql_logger` | Query Indigo SQL Logger history for one device and one or more columns over a time range. Returns time-bucketed points plus min/max/current (a value from inside the window, or null), and `before`: the last value LOGGED before the window ({t, v}, or null). SQL Logger only writes on change, so `before` may be old and cannot tell "unchanged" from "logging stopped"; for live state use the Indigo server's own tools. Text columns return the latest string value per bucket and null min/max (no arithmetic on text). To compare columns of the same device, pass several `columns` in ONE call. Differs from query_event_log (narrated events); SQL Logger is a per-device-column time series. Use find_devices / list_devices for device IDs and list_sql_logger_columns for valid column names. |
+| `query_sql_logger` | Query Indigo SQL Logger history for one device and one or more columns over a time range. Returns time-bucketed points plus min/max/current (a value from inside the window, or null), and `before`: the last value LOGGED before the window ({t, v}, or null). SQL Logger only writes on change, so `before` may be old and cannot tell "unchanged" from "logging stopped"; for live state use the Indigo server's own tools. Text columns return the latest string value per bucket and null min/max (no arithmetic on text). To compare columns of the same device, pass several `columns` in ONE call. Differs from query_event_log (narrated events); SQL Logger is a per-device-column time series. Use find_devices / list_devices for device IDs and list_sql_logger_columns for valid column names. Returns data only and draws nothing; to show the person a chart, use show_history_chart. |
+| `show_history_chart` | Show the person an interactive history chart (time-range picker, overlaid columns) for one device. Call this ONLY when the person asks to see, show, plot or chart history. Make ONE call per chart; to compare columns of the same device, pass several `columns` in that one call. Never call it to read or analyse data: use query_sql_logger for that, which draws nothing. It takes the same arguments as query_sql_logger and returns the same data, so in a client that does not render views you still get the data. Its result is the full data: when the person also asks a question about it, answer from this result and do not call query_sql_logger again. Where the chart is shown, do not also draw your own chart of the same data. |
 
 ### System tools (7)
 

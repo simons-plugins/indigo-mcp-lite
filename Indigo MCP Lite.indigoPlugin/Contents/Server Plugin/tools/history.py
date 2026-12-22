@@ -24,10 +24,19 @@ _HISTORY_VIEW_MIME = "text/html;profile=mcp-app"
 
 _MAX_COLUMNS = 8
 
-_UI_DESCRIPTION = (
-    "In this client the result is also shown to the user as an "
-    "interactive chart with a range picker and column toggles, so do "
-    "not draw another chart of the same data."
+_CHART_DESCRIPTION = (
+    "Show the person an interactive history chart (time-range picker, "
+    "overlaid columns) for one device. Call this ONLY when the person "
+    "asks to see, show, plot or chart history. Make ONE call per chart; "
+    "to compare columns of the same device, pass several `columns` in "
+    "that one call. Never call it to read or analyse data: use "
+    "query_sql_logger for that, which draws nothing. It takes the same "
+    "arguments as query_sql_logger and returns the same data, so in a "
+    "client that does not render views you still get the data. Its "
+    "result is the full data: when the person also asks a question "
+    "about it, answer from this result and do not call "
+    "query_sql_logger again. Where the chart is shown, do not also "
+    "draw your own chart of the same data."
 )
 
 _UNCONFIGURED_MSG = (
@@ -38,6 +47,8 @@ _UNCONFIGURED_MSG = (
 
 def register(handler, *, history_db_provider, plugin_folder=None, **_):
     """Register the SQL Logger history tools onto the given MCPHandler."""
+    input_schema = _history_input_schema()
+    run = lambda **args: _query_sql_logger_handler(args, history_db_provider)  # noqa: E731
     handler.register_tool(
         name="query_sql_logger",
         description=(
@@ -55,56 +66,22 @@ def register(handler, *, history_db_provider, plugin_folder=None, **_):
             "Differs from query_event_log (narrated "
             "events); SQL Logger is a per-device-column time series. "
             "Use find_devices / list_devices for device IDs and "
-            "list_sql_logger_columns for valid column names."
+            "list_sql_logger_columns for valid column names. "
+            "Returns data only and draws nothing; to show the person a "
+            "chart, use show_history_chart."
         ),
-        input_schema={
-            "type": "object",
-            "required": ["device_id"],
-            "properties": {
-                "device_id": {
-                    "type": "integer",
-                    "description": "Indigo device ID (integer).",
-                },
-                "column": {
-                    "type": "string",
-                    "description": (
-                        "SQL Logger column name — e.g. `onOffState`, "
-                        "`brightness`, `sensorValue`, `accumEnergyTotal`. "
-                        "Case-folded internally; must match a real column "
-                        "(see list_sql_logger_columns). Give exactly one "
-                        "of `column` or `columns`."
-                    ),
-                },
-                "columns": {
-                    "type": "array",
-                    "items": {"type": "string", "minLength": 1},
-                    "minItems": 1,
-                    "maxItems": _MAX_COLUMNS,
-                    "description": (
-                        "1-8 distinct column names of the same device, "
-                        "queried together; the result is a `series` list "
-                        "with one entry per column. Give exactly one of "
-                        "`column` or `columns`."
-                    ),
-                },
-                "time_range": {
-                    "type": "string",
-                    "enum": list(_ALLOWED_TIME_RANGES),
-                    "description": (
-                        "Pre-defined window + bucket size. `1h` is raw, "
-                        "others bucket for readability. Default `24h`."
-                    ),
-                    "default": "24h",
-                },
-            },
-            "additionalProperties": False,
-        },
-        handler=lambda **args: _query_sql_logger_handler(args, history_db_provider),
+        input_schema=input_schema,
+        handler=run,
+    )
+    handler.register_tool(
+        name="show_history_chart",
+        description=_CHART_DESCRIPTION,
+        input_schema=input_schema,
+        handler=run,
         # MCP Apps (SEP-1865): hosts that support it render the view;
-        # other clients ignore _meta.
+        # other clients ignore _meta. The view is on this tool only
+        # (ADR-0006): query_sql_logger is data only.
         meta={"ui": {"resourceUri": _HISTORY_VIEW_URI}},
-        # Appended only for clients that advertised MCP Apps support.
-        ui_description=_UI_DESCRIPTION,
     )
     handler.register_tool(
         name="list_sql_logger_columns",
@@ -124,11 +101,57 @@ def register(handler, *, history_db_provider, plugin_folder=None, **_):
     handler.register_resource(
         uri=_HISTORY_VIEW_URI,
         name="SQL Logger history chart",
-        description="Interactive history chart (MCP Apps view) for query_sql_logger.",
+        description="Interactive history chart (MCP Apps view) for show_history_chart.",
         handler=lambda: _read_history_view(plugin_folder),
         mime_type=_HISTORY_VIEW_MIME,
         meta={"ui": {"prefersBorder": True}},
     )
+
+
+def _history_input_schema():
+    """Shared by query_sql_logger and show_history_chart: same arguments."""
+    return {
+        "type": "object",
+        "required": ["device_id"],
+        "properties": {
+            "device_id": {
+                "type": "integer",
+                "description": "Indigo device ID (integer).",
+            },
+            "column": {
+                "type": "string",
+                "description": (
+                    "SQL Logger column name — e.g. `onOffState`, "
+                    "`brightness`, `sensorValue`, `accumEnergyTotal`. "
+                    "Case-folded internally; must match a real column "
+                    "(see list_sql_logger_columns). Give exactly one "
+                    "of `column` or `columns`."
+                ),
+            },
+            "columns": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "minItems": 1,
+                "maxItems": _MAX_COLUMNS,
+                "description": (
+                    "1-8 distinct column names of the same device, "
+                    "queried together; the result is a `series` list "
+                    "with one entry per column. Give exactly one of "
+                    "`column` or `columns`."
+                ),
+            },
+            "time_range": {
+                "type": "string",
+                "enum": list(_ALLOWED_TIME_RANGES),
+                "description": (
+                    "Pre-defined window + bucket size. `1h` is raw, "
+                    "others bucket for readability. Default `24h`."
+                ),
+                "default": "24h",
+            },
+        },
+        "additionalProperties": False,
+    }
 
 
 def _read_history_view(plugin_folder):

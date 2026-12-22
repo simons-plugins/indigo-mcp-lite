@@ -17,7 +17,7 @@ Stdlib-only MCP server plugin. Replaces mlamoure's [`indigomcp`](../indigomcp/) 
 Intel Mac under Indigo 2025.2 / Python 3.13, where LanceDB no longer installs and
 the upstream embedding-based search is unusable.
 
-Surface before Indigo 2026.1: 93 deterministic tools (the three tag tools
+Surface before Indigo 2026.1: 94 deterministic tools (the three tag tools
 register but fail with a version message there), including a novel
 `find_devices`, matching (and now exceeding) the upstream `indigo-mcp-server`
 API (devices, variables, action groups, plugins, event log,

@@ -94,7 +94,8 @@ only what the built-in server does not do:
   find_automation_references, list_automation_scripts decode the
   Indigo database file; no lookup tool on either server can see it.
 - HISTORY: SQL Logger queries (query_sql_logger,
-  list_sql_logger_columns).
+  list_sql_logger_columns) and, only when the person asks to see a
+  chart, show_history_chart.
 - PLUGIN ACTIONS: list_plugin_actions / plugin_execute_action discover
   and run any plugin's own actions.
 - LAMPLIGHTER: lamplighter_* (below).
