@@ -2,13 +2,13 @@
 parent: Decisions
 nav_order: 4
 title: "ADR-0004: A lite tool may carry an MCP Apps view, as bundled self-contained HTML that only calls lite's own tools"
-status: "accepted"
+status: "superseded"
 date: 2026-12-12
 decision-makers: solo (Simon)
 consulted: none
 informed: none
 supersedes: none
-superseded_by: none
+superseded_by: ADR-0006
 ---
 # ADR-0004: A lite tool may carry an MCP Apps view, as bundled self-contained HTML that only calls lite's own tools
 

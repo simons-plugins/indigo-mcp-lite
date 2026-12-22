@@ -1,4 +1,4 @@
-"""MCP Apps history view: _meta wiring, resource serving, and wire stability.
+"""MCP Apps history view: _meta wiring (show_history_chart only, ADR-0006), resource serving, and wire stability.
 
 Pins that only ``query_sql_logger`` advertises the view, that
 ``tools/call`` output is unchanged, and that the HTML resource is
@@ -54,12 +54,81 @@ def sqlite_db(tmp_path):
     return path
 
 
-def test_tools_list_meta_only_on_query_sql_logger(mock_indigo):
+def test_tools_list_meta_only_on_show_history_chart(mock_indigo):
     tools = _rpc(_handler(mock_indigo), "tools/list")["result"]["tools"]
     by_name = {t["name"]: t for t in tools}
-    assert by_name["query_sql_logger"]["_meta"] == {"ui": {"resourceUri": URI}}
-    others = [n for n, t in by_name.items() if n != "query_sql_logger" and "_meta" in t]
+    assert by_name["show_history_chart"]["_meta"] == {"ui": {"resourceUri": URI}}
+    assert "_meta" not in by_name["query_sql_logger"]
+    others = [n for n, t in by_name.items() if n != "show_history_chart" and "_meta" in t]
     assert others == []
+
+
+@pytest.mark.parametrize("caps", [{}, {"extensions": {
+    "io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}}])
+def test_query_sql_logger_has_no_meta_or_extra_text_for_any_client(mock_indigo, caps):
+    handler = _handler(mock_indigo)
+    plain = _tools_by_name(handler)["query_sql_logger"]
+    tools = _tools_by_name(handler, _initialize(handler, caps))
+    assert "_meta" not in tools["query_sql_logger"]
+    assert tools["query_sql_logger"]["description"] == plain["description"]
+    assert "chart" not in plain["description"].lower() or "draws nothing" in plain["description"]
+    # show_history_chart carries the view for every client, with one plain description.
+    assert tools["show_history_chart"]["_meta"] == {"ui": {"resourceUri": URI}}
+    assert tools["show_history_chart"]["description"] == \
+        _tools_by_name(handler)["show_history_chart"]["description"]
+
+
+def test_show_history_chart_description_tells_the_model_when_to_call(mock_indigo):
+    desc = _tools_by_name(_handler(mock_indigo))["show_history_chart"]["description"]
+    for phrase in ("ONLY when the person asks", "ONE call per chart", "`columns`",
+                   "query_sql_logger", "draws nothing", "same data",
+                   "do not also draw your own chart"):
+        assert phrase in desc, phrase
+
+
+def test_both_tools_share_one_input_schema(mock_indigo):
+    by = _tools_by_name(_handler(mock_indigo))
+    assert by["show_history_chart"]["inputSchema"] == by["query_sql_logger"]["inputSchema"]
+
+
+def _call(handler, name, arguments):
+    result = _rpc(handler, "tools/call", {"name": name, "arguments": arguments})["result"]
+    payload = json.loads(result["content"][0]["text"])
+    if payload.get("tool") == name:
+        payload["tool"] = "X"
+    return bool(result.get("isError")), payload
+
+
+@pytest.mark.parametrize("arguments", [
+    {"device_id": 42, "column": "brightness", "time_range": "1h"},
+    {"device_id": 42, "columns": ["brightness", "nope"], "time_range": "1h"},
+    {"device_id": 42, "column": "nope"},
+    {"device_id": 42, "column": "brightness", "bogus": 1},
+    {"device_id": 42},
+    {"device_id": 42, "column": "brightness", "time_range": "9y"},
+])
+def test_both_tools_return_identical_results(mock_indigo, sqlite_db, arguments):
+    db = HistoryDB(db_type="sqlite", logger=MagicMock(), sqlite_path=sqlite_db)
+    handler = _handler(mock_indigo, history_db=db)
+    assert _call(handler, "query_sql_logger", arguments) == _call(handler, "show_history_chart", arguments)
+
+
+def test_both_tools_fail_the_same_way_when_unconfigured(mock_indigo):
+    handler = _handler(mock_indigo)
+    args = {"device_id": 42, "column": "brightness"}
+    q = _call(handler, "query_sql_logger", args)
+    assert q == _call(handler, "show_history_chart", args)
+    assert q[0] is True and "not configured" in q[1]["error"]
+
+
+def test_view_calls_only_registered_lite_tools_and_none_carries_a_view(mock_indigo):
+    html = (BUNDLE / "Contents" / "Server Plugin" / "ui" / "history.html").read_text(encoding="utf-8")
+    called = set(re.findall(r'name:\s*"([a-z_]+)"\s*,\s*arguments', html))
+    assert called == {"query_sql_logger", "list_sql_logger_columns"}
+    by = _tools_by_name(_handler(mock_indigo))
+    for name in called:
+        assert name in by
+        assert "_meta" not in by[name]
 
 
 def test_tools_call_result_keys_unchanged(mock_indigo, sqlite_db):
@@ -117,8 +186,10 @@ def test_resource_without_meta_has_no_meta_key():
 
 
 # ----- MCP Apps capability gating of the description suffix ----------------
+# No lite tool uses ui_description any more (ADR-0006), but the handler
+# mechanism is kept; these pin it on a throwaway tool.
 
-UI_SENTENCE = "do not draw another chart of the same data"
+UI_SENTENCE = "extra for ui clients"
 UI_CAPS = {"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": [MIME]}}}
 
 
@@ -145,30 +216,27 @@ def _tools_by_name(handler, session_id=None):
     return {t["name"]: t for t in json.loads(response["content"])["result"]["tools"]}
 
 
-def _plain_descriptions(handler):
-    return {n: t["description"] for n, t in _tools_by_name(handler).items()}
+def _dummy_handler():
+    handler = MCPHandler(server_name="test", server_version="0")
+    handler.register_tool(name="d", description="plain", input_schema={"type": "object"},
+                          handler=lambda: 1, ui_description=UI_SENTENCE)
+    return handler
+
+
+def test_no_lite_tool_uses_ui_description(mock_indigo):
+    handler = _handler(mock_indigo)
+    assert [n for n, i in handler._tools.items() if "ui_description" in i] == []
 
 
 @pytest.mark.parametrize("session_kind", ["ui", "no_ui", "unknown", "no_header"])
-def test_description_suffix_gating(mock_indigo, session_kind):
-    handler = _handler(mock_indigo)
-    plain = _plain_descriptions(handler)
+def test_description_suffix_gating(session_kind):
+    handler = _dummy_handler()
     sid = {"ui": lambda: _initialize(handler, UI_CAPS),
            "no_ui": lambda: _initialize(handler, {}),
            "unknown": lambda: "not-a-session",
            "no_header": lambda: None}[session_kind]()
-    tools = _tools_by_name(handler, sid)
-    desc = tools["query_sql_logger"]["description"]
-    if session_kind == "ui":
-        assert desc.startswith(plain["query_sql_logger"] + " ")
-        assert UI_SENTENCE in desc
-        assert "interactive chart with a range picker and column toggles" in desc
-    else:
-        assert desc == plain["query_sql_logger"]
-    # other tools are never altered; _meta is on the tool in every case
-    assert {n: t["description"] for n, t in tools.items() if n != "query_sql_logger"} == \
-        {n: d for n, d in plain.items() if n != "query_sql_logger"}
-    assert tools["query_sql_logger"]["_meta"] == {"ui": {"resourceUri": URI}}
+    desc = _tools_by_name(handler, sid)["d"]["description"]
+    assert desc == ("plain " + UI_SENTENCE if session_kind == "ui" else "plain")
 
 
 @pytest.mark.parametrize("caps", [
@@ -179,13 +247,13 @@ def test_description_suffix_gating(mock_indigo, session_kind):
     {"extensions": {}},
     "garbage",
 ])
-def test_malformed_or_wrong_capability_means_no_suffix(mock_indigo, caps):
-    handler = _handler(mock_indigo)
+def test_malformed_or_wrong_capability_means_no_suffix(caps):
+    handler = _dummy_handler()
     sid = _initialize(handler, caps)
-    assert UI_SENTENCE not in _tools_by_name(handler, sid)["query_sql_logger"]["description"]
+    assert _tools_by_name(handler, sid)["d"]["description"] == "plain"
 
 
-def test_initialize_log_line_reports_ui(mock_indigo):
+def test_initialize_log_line_reports_ui():
     logger = MagicMock()
     handler = MCPHandler(server_name="t", server_version="0", logger=logger)
     _initialize(handler, UI_CAPS)

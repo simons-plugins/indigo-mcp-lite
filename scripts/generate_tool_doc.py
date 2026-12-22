@@ -124,7 +124,7 @@ def _is_lookup(n):
     return n.startswith("list_") or n.startswith("get_")
 
 
-_HISTORY_TOOLS = frozenset({"query_sql_logger", "list_sql_logger_columns"})
+_HISTORY_TOOLS = frozenset({"query_sql_logger", "show_history_chart", "list_sql_logger_columns"})
 
 
 def _is_lookup_final(n):
