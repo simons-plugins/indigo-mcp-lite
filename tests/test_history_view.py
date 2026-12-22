@@ -1,6 +1,6 @@
 """MCP Apps history view: _meta wiring (show_history_chart only, ADR-0006), resource serving, and wire stability.
 
-Pins that only ``query_sql_logger`` advertises the view, that
+Pins that only ``show_history_chart`` advertises the view, that
 ``tools/call`` output is unchanged, and that the HTML resource is
 self-contained and fails loudly (-32603) rather than serving nothing.
 """

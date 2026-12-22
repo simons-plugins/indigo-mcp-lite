@@ -70,7 +70,8 @@ Rules carried forward from ADR-0004, unchanged:
 * A view is one self-contained HTML document under `Server Plugin/ui/`,
   served by `resources/read` with mimeType `text/html;profile=mcp-app`.
   No CDN, no external script, font or image, no `fetch` or WebSocket. It
-  talks only to its host over `postMessage`.
+  declares no CSP domains and talks only to its host over `postMessage`.
+  A test pins this.
 * A view reads the same JSON the model reads (`content[0].text`). Lite
   does not return `structuredContent` or view-only data, so the text
   result stays complete on every client.
@@ -121,9 +122,20 @@ anyway. Option 4 throws away a chart people do want when they ask for it.
 * `tests/test_history_view.py` checks that `query_sql_logger` has no
   `_meta` for any client, that `show_history_chart` has it, that the two
   return identical results including error results, and that the view
-  calls only registered lite tools none of which carries a view.
+  calls only registered lite tools none of which carries a view. It still
+  checks, as under ADR-0004, that the `tools/call` result has no
+  `structuredContent`, that the view is self-contained, and that a
+  missing or empty view file is an error.
 
 ## More Information
 
 * Supersedes [ADR-0004](0004-mcp-apps-views-on-lite-tools.md) as a whole.
 * MCP Apps spec: https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx
+* Carried forward from ADR-0004: a view suits something every lite user
+  should get built in. A persistent dashboard is better made as a Claude
+  artifact that queries lite through the connector.
+* Carried forward from ADR-0004, still not decided: views that act (for
+  example a Lamplighter zone panel with lock and release buttons). The
+  rules above allow one, on its own tool, because those tools are lite's
+  own. A view that needs device control on Indigo 2026.1+ would have to
+  revisit ADR-0003 first.

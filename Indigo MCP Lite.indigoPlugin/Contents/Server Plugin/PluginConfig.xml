@@ -46,7 +46,7 @@
         <Label>Indigo SQL Logger Database (optional)</Label>
     </Field>
     <Field id="historyHelp" type="label" fontSize="small" fontColor="darkgray">
-        <Label>Enables the query_sql_logger / list_sql_logger_columns history tools. Leave as "Not configured" if you don't use the SQL Logger plugin.</Label>
+        <Label>Enables the SQL Logger history and chart tools. Leave as "Not configured" if you don't use the SQL Logger plugin.</Label>
     </Field>
 
     <Field id="dbType" type="menu" defaultValue="none">

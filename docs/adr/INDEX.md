@@ -9,4 +9,4 @@ ADRs follow MADR 4.0.0 (https://adr.github.io/madr/).
 | [0003](0003-extension-layer-on-indigo-2026-1.md) | On Indigo 2026.1+, lite registers only its extension tools; the server's built-in MCP is the general surface | Accepted |
 | [0004](0004-mcp-apps-views-on-lite-tools.md) | A lite tool may carry an MCP Apps view, as bundled self-contained HTML that only calls lite's own tools | Superseded by 0006 |
 | [0005](0005-saved-pages-markup-from-the-model-script-from-lite.md) | Saved pages: the model writes markup and CSS and marks live elements; lite validates by refusal and supplies the only script | Accepted |
-| [0006](0006-history-chart-is-its-own-tool.md) | A view is never attached to a tool the model calls to read data; the history chart is its own tool, `show_history_chart` | Accepted |
+| [0006](0006-history-chart-is-its-own-tool.md) | A view goes on its own tool, never on a tool the model calls to read data | Accepted |

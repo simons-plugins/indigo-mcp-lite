@@ -32,9 +32,11 @@ _CHART_DESCRIPTION = (
     "that one call. Never call it to read or analyse data: use "
     "query_sql_logger for that, which draws nothing. It takes the same "
     "arguments as query_sql_logger and returns the same data, so in a "
-    "client that does not render views you still get the data. Where "
-    "the chart is shown, do not also draw your own chart of the same "
-    "data."
+    "client that does not render views you still get the data. Its "
+    "result is the full data: when the person also asks a question "
+    "about it, answer from this result and do not call "
+    "query_sql_logger again. Where the chart is shown, do not also "
+    "draw your own chart of the same data."
 )
 
 _UNCONFIGURED_MSG = (
